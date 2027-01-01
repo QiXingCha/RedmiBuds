@@ -67,6 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         return CardBattery(levels: levels, warning: warning, state: status)
     }
     private var productName: String { selected?.model.name ?? "Redmi Buds" }
+    private var historyTarget: Headset? {
+        guard state == .poweredOn, presence.connected, selected?.address != nil else { return nil }
+        return selected
+    }
     private var needsChoice: Bool {
         !presence.connected && selected?.address == nil && !classic.paired.isEmpty
     }
@@ -95,10 +99,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         return delay < 60 ? "\(delay) 秒前收到广播" : "\(delay/60) 分钟前收到广播"
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    private func makeStatusItem() {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.target = self
         status.button?.action = #selector(togglePanel)
+        status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        status.button?.setAccessibilityHelp("点按打开控制面板，右键点按打开快捷菜单")
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        makeStatusItem()
         battery.trace = { [weak self] in self?.note($0) }
         battery.onNoiseChange = { [weak self] in self?.objectWillChange.send() }
         setIcon()
@@ -210,7 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         button.title = percent.map { " \($0)%" } ?? ""
         var label = productName + (connected ? " · 已连接" : " · 未连接")
         if let levels { label += "\n" + levels.summary }
-        button.toolTip = label
+        button.toolTip = label + "\n右键点按打开快捷菜单"
         button.setAccessibilityLabel(label)
     }
 
@@ -417,7 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         case .low(_, demo: false): showCurrent()
         case .choose:
             dismiss()
-            showPanel(startInSettings: true)
+            showPanel(.choose)
         case .permission: openPrivacy()
         case .disabled, .pair: openBluetooth()
         case .prepare, .retry: radio.beginLearning()
@@ -535,19 +545,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         battery.refresh(.retry)
     }
 
+    private func statusMenu() -> StatusMenu {
+        let detail: String
+        if radio.isLearning { detail = "正在识别开盖信号" }
+        else if presence.connected { detail = historyTarget == nil ? "仅音频连接" : "已连接" }
+        else if state == .unauthorized { detail = "需要蓝牙权限" }
+        else if state == .poweredOff { detail = "蓝牙已关闭" }
+        else if needsChoice { detail = "请选择耳机" }
+        else { detail = attempt == nil ? "未连接" : "正在连接…" }
+        return StatusMenu(heading: productName + " · " + detail,
+                          levels: presence.connected ? battery.levels : nil,
+                          historyTarget: historyTarget, learning: radio.isLearning,
+                          deadline: prompts.paused ? prompts.deadline : nil)
+    }
+
+    private func perform(_ command: StatusMenu.Command) {
+        guard !paused else { return }
+        switch command {
+        case .status: showCurrent()
+        case .history(let target): showPanel(.history(target))
+        case .pause(let duration): prompts.setPause(until: duration.deadline())
+        case .resume: prompts.setPause(until: nil)
+        case .settings: showPanel(.settings)
+        case .quit: quit()
+        }
+    }
+
     @objc private func togglePanel() {
+        if StatusMenu.requested(by: NSApp.currentEvent), let button = status.button, !paused {
+            panel?.close()
+            if let command = statusMenu().track(from: button) { perform(command) }
+            return
+        }
         if let panel, panel.isShown { panel.performClose(nil); return }
         showPanel()
     }
 
-    private func showPanel(startInSettings: Bool = false) {
+    private enum PanelEntry {
+        case dashboard, settings, choose, history(Headset)
+    }
+
+    private func showPanel(_ entry: PanelEntry = .dashboard) {
         guard let button = status.button, !paused else { return }
-        if panel?.isShown == true {
-            showPage(startInSettings && !classic.paired.isEmpty ? .settings : .dashboard)
-            return
+        let shown = panel?.isShown == true
+        if !shown { classic.updateDevice() }
+        switch entry {
+        case .dashboard: showPage(.dashboard)
+        case .settings: showPage(.settings)
+        case .choose: showPage(classic.paired.isEmpty ? .dashboard : .settings)
+        case .history(let target):
+            // A connection event may have switched headsets during menu tracking.
+            guard historyTarget == target else { return }
+            showPage(.history(nil))
         }
-        classic.updateDevice()
-        showPage(startInSettings && !classic.paired.isEmpty ? .settings : .dashboard)
+        guard !shown else { return }
         if page == .dashboard, presence.connected, levels?.earPercent == nil { battery.refresh() }
         let panel = NSPopover()
         panel.behavior = .transient
@@ -583,7 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         private var ready: Bool { app.state == .poweredOn }
         private var login: SMAppService.Status { SMAppService.mainApp.status }
         private var canSwitch: Bool { !learning && app.attempt == nil }
-        private var canRefresh: Bool { ready && connected && app.selected?.address != nil }
+        private var canRefresh: Bool { app.historyTarget != nil }
         private var tint: Color { scheme == .dark ? .panelMint : .panelAccent }
 
         private var subtitle: String {
@@ -986,9 +1037,64 @@ extension AppDelegate {
         return window.performKeyEquivalent(with: event)
     }
 
+    private func checkStatusMenu() {
+        for name in ["idle", "nearby", "audio-only", "audio-permission", "choose"] {
+            samplePanel(name)
+            let menu = statusMenu()
+            precondition(menu.item(withTitle: "电量记录") == nil && !battery.controlsVisible)
+            precondition(menu.items.allSatisfy { !$0.title.contains("%") })
+        }
+        samplePanel("connected", includePairing: false)
+        battery.simulateHistory()
+        let menu = statusMenu()
+        let count = battery.watch.history.samples.count
+        precondition(count > 1 && panel == nil && !battery.reading && !battery.noiseBusy)
+        precondition(menu.items[1].title == battery.levels?.summary)
+        func choose(_ title: String, in menu: StatusMenu, submenu: Bool = false) -> StatusMenu.Command {
+            let list = submenu ? menu.items.compactMap(\.submenu).first! : menu
+            let index = list.indexOfItem(withTitle: title)
+            precondition(index >= 0 && list.items[index].isEnabled)
+            list.performActionForItem(at: index)
+            return menu.selection!
+        }
+        perform(choose("30 分钟", in: menu, submenu: true))
+        precondition(prompts.paused && panel == nil)
+        perform(choose("立即恢复提示", in: statusMenu()))
+        precondition(!prompts.paused && battery.watch.history.samples.count == count)
+        let history = choose("电量记录", in: statusMenu())
+        let original = selected
+        selected = Headset(.redmi8Pro, address: "02-01-02-03-04-06")
+        perform(history)
+        precondition(panel == nil)
+        selected = original
+        for (command, expected) in [(history, Page.history(nil)), (choose("设置…", in: statusMenu()), .settings)] {
+            perform(command)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            guard let panel, panel.isShown, let window = panel.contentViewController?.view.window,
+                  page == expected, !battery.controlsVisible, !battery.reading, !battery.noiseBusy,
+                  battery.watch.history.samples.count == count, sendKey("[", 33, to: window) else {
+                print("快捷菜单未直接进入目标页面，或启动了额外查询")
+                exit(10)
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
+            precondition(page == .dashboard && battery.controlsVisible)
+            panel.close()
+            waitForClose(panel)
+        }
+        print("快捷菜单可暂停、恢复和直达记录与设置，切换耳机后旧入口失效")
+    }
+
+    private func waitForClose(_ closing: NSPopover) {
+        let timeout = Date(timeIntervalSinceNow: 2)
+        while panel != nil && Date() < timeout {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        precondition(!closing.isShown && panel == nil && closing.contentViewController == nil)
+    }
+
     /// A real popover takes keyboard focus differently from the offscreen renderer.
     func checkPanelFocus() {
-        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        makeStatusItem()
         status.button?.image = MenuSymbol.offline
         defer { NSStatusBar.system.removeStatusItem(status) }
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
@@ -1046,12 +1152,9 @@ extension AppDelegate {
             }
             print(example, "面板快捷键通过检查")
             panel.close()
-            let timeout = Date(timeIntervalSinceNow: 2)
-            while self.panel != nil && Date() < timeout {
-                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-            }
-            precondition(!panel.isShown && self.panel == nil && panel.contentViewController == nil)
+            waitForClose(panel)
         }
+        checkStatusMenu()
         samplePanel("choose")
         precondition(needsChoice && classic.paired.count == 2)
         popup.model.mode = .choose

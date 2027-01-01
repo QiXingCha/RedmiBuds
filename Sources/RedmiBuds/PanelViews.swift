@@ -400,10 +400,8 @@ struct PromptMenu: View {
                 Divider()
             }
             Section("暂停开盖和连接提示") {
-                ForEach([30, 60, 120], id: \.self) { minutes in
-                    Button(minutes < 60 ? "30 分钟" : "\(minutes / 60) 小时") {
-                        change(Date(timeIntervalSinceNow: Double(minutes * 60)))
-                    }
+                ForEach(PromptPause.allCases, id: \.self) { duration in
+                    Button(duration.label) { change(duration.deadline()) }
                 }
             }
             Divider()
