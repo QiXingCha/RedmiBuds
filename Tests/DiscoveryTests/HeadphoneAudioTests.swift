@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import BudsCore
 @testable import RedmiBuds
@@ -211,19 +212,25 @@ final class HeadphoneAudioTests: XCTestCase {
         audio.stop()
     }
 
-    @MainActor func testSwitchTimeoutDoesNotRetryOrImplySuccess() async throws {
+    @MainActor func testSwitchTimeoutDoesNotRetryOrImplySuccess() async {
         let driver = SimulatedAudio()
         driver.current = 99
         driver.delayRoute = true
         let audio = HeadphoneAudio(hardware: driver, confirmationDelay: .milliseconds(35))
         audio.show(first, paired: [first])
+        // The confirmation task may not start immediately on a busy runner.
+        // Wait for its published result instead of racing it with a second sleep.
+        let timedOut = expectation(description: "等待输出切换超时")
+        let subscription = audio.$error.compactMap { $0 }.sink { _ in timedOut.fulfill() }
+        defer { subscription.cancel(); audio.stop() }
         audio.apply(.useHeadphones, from: audio.state)
-        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(audio.switching)
+        XCTAssertNil(audio.error)
+        await fulfillment(of: [timedOut], timeout: 3)
         XCTAssertFalse(audio.switching)
         XCTAssertFalse(audio.state.isCurrent)
-        XCTAssertNotNil(audio.error)
+        XCTAssertEqual(audio.error, "未能切换输出")
         XCTAssertEqual(driver.commands, [.useHeadphones])
-        audio.stop()
     }
 
     @MainActor func testLateDuplicateOutputPreventsSwitchEvenBeforeNotification() async {
@@ -276,5 +283,101 @@ final class HeadphoneAudioTests: XCTestCase {
         XCTAssertEqual(audio.state.volume, 0.4)
         XCTAssertNil(audio.error)
         audio.stop()
+    }
+}
+
+extension HeadphoneAudioTests {
+    @MainActor func testPropertyBurstsCoalesceAndDeviceDiscoveryWins() async {
+        var events = [Bool]()
+        let changes = OutputNotifications { events.append($0) }
+        for i in 0..<1000 { changes.receive(discover: i == 321) }
+        XCTAssertTrue(events.isEmpty)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(events, [true])
+        changes.receive(discover: false)
+        changes.receive(discover: false)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(events, [true, false])
+        changes.receive(discover: true)
+        changes.cancel()
+        changes.receive(discover: true)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(events, [true, false])
+    }
+
+    @MainActor func testIdenticalVolumeStepsDoNotWriteOrRepublish() async {
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver)
+        audio.show(first, paired: [first])
+        var notifications = 0
+        let subscription = audio.objectWillChange.sink { notifications += 1 }
+        for _ in 0..<50 { audio.apply(.volume(0.42), from: audio.state) }
+        XCTAssertTrue(driver.commands.isEmpty)
+        XCTAssertEqual(notifications, 0)
+        driver.level = 0.25 // A hardware key changed it before the property callback.
+        audio.apply(.volume(0.42), from: audio.state)
+        XCTAssertEqual(driver.commands, [.volume(0.42)])
+        audio.apply(.volume(0.5), from: audio.state)
+        XCTAssertEqual(notifications, 1)
+        subscription.cancel()
+        audio.stop()
+    }
+}
+
+extension HeadphoneAudioTests {
+    @MainActor func testRememberAndForgetVolumeAreLocalAndRestoreIsExplicit() async throws {
+        let suite = "RedmiBudsTests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver, preferences: defaults)
+        audio.show(first, paired: [first])
+        XCTAssertNil(audio.favoriteVolume)
+        audio.rememberVolume(from: audio.state)
+        XCTAssertEqual(audio.favoriteVolume, 0.42)
+        audio.stop()
+
+        driver.muted = true
+        driver.level = 0.1
+        let reopened = HeadphoneAudio(hardware: driver, preferences: defaults)
+        reopened.show(first, paired: [first])
+        XCTAssertEqual(reopened.favoriteVolume, 0.42)
+        XCTAssertTrue(driver.commands.isEmpty)
+        reopened.restoreVolume(from: reopened.state)
+        reopened.restoreVolume(from: reopened.state)
+        XCTAssertEqual(driver.commands, [.volume(0.42)])
+        XCTAssertEqual(reopened.state.muted, true)
+        driver.level = 0
+        driver.changed?(false)
+        reopened.rememberVolume(from: reopened.state)
+        XCTAssertEqual(HeadphoneAudio(hardware: driver, preferences: defaults).favoriteVolume, 0)
+        reopened.forgetVolume()
+        reopened.restoreVolume(from: reopened.state)
+        XCTAssertNil(HeadphoneAudio(hardware: driver, preferences: defaults).favoriteVolume)
+        XCTAssertEqual(driver.commands, [.volume(0.42)])
+        reopened.stop()
+    }
+
+    @MainActor func testFavoriteVolumeRejectsStaleUIAndRechecksTheOutput() async {
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver)
+        audio.show(first, paired: [first])
+        let previous = audio.state
+        driver.level = 0.2
+        driver.changed?(false)
+        audio.rememberVolume(from: previous)
+        XCTAssertNil(audio.favoriteVolume)
+        audio.rememberVolume(from: audio.state)
+        driver.level = 0.5
+        driver.changed?(false)
+        let displayed = audio.state
+        driver.current = 99
+        audio.restoreVolume(from: displayed)
+        XCTAssertFalse(audio.state.isCurrent)
+        audio.rememberVolume(from: displayed)
+        XCTAssertEqual(audio.favoriteVolume, 0.2)
+        audio.stop()
+        audio.restoreVolume(from: displayed)
+        XCTAssertTrue(driver.commands.isEmpty)
     }
 }

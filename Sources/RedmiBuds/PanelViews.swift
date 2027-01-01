@@ -66,6 +66,7 @@ struct PanelIcon: View {
     var action: () -> Void
     @State private var hover = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
         Button(action: action) {
@@ -81,6 +82,8 @@ struct PanelIcon: View {
             .overlay(Circle().strokeBorder(.primary.opacity(0.07)))
             .contentShape(Circle())
         }.buttonStyle(.plain)
+            .scaleEffect(hover && !reduced ? 1.055 : 1)
+            .animation(reduced ? nil : .easeOut(duration: 0.14), value: hover)
             .onHover { hover = $0 }
             .help(label).accessibilityLabel(label)
     }
@@ -171,21 +174,21 @@ struct BatteryStrip: View {
         return HStack(spacing: 8) {
             ZStack {
                 Circle().stroke(.primary.opacity(0.10), lineWidth: 3)
-                if let percent = cell?.percent, percent > 0 {
-                    Circle().trim(from: 0, to: CGFloat(percent) / 100)
-                        .stroke(tint(cell), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(reduced ? nil : .easeOut(duration: 0.28), value: percent)
-                }
+                Circle().trim(from: 0, to: CGFloat(cell?.percent ?? 0) / 100)
+                    .stroke(tint(cell), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(reduced ? nil : .easeInOut(duration: 0.28), value: cell)
                 Image(systemName: charging ? "bolt.fill" : symbol)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(charging ? tint(cell) : Color.primary.opacity(cell == nil ? 0.35 : 0.78))
             }.frame(width: 29, height: 29)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(Color.panelSecondary)
+                Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Color.panelSecondary)
                 Text(value).font(.system(size: 17, weight: .semibold, design: .rounded))
                     .monospacedDigit().lineLimit(1).minimumScaleFactor(0.88)
                     .foregroundStyle(cell == nil ? Color.secondary : .primary)
+                    .contentTransition(.numericText(countsDown: true))
+                    .animation(reduced ? nil : .easeOut(duration: 0.22), value: value)
             }.frame(width: 49, alignment: .leading)
         }.frame(maxWidth: .infinity)
             .accessibilityElement(children: .ignore).accessibilityLabel(description).help(description)
@@ -194,6 +197,7 @@ struct BatteryStrip: View {
 
 struct OutputControls: View {
     @ObservedObject var audio: HeadphoneAudio
+    @Environment(\.accessibilityReduceMotion) private var reduced
     let openSound: () -> Void
     @Environment(\.colorScheme) private var scheme
 
@@ -212,16 +216,17 @@ struct OutputControls: View {
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain).help("打开系统声音设置")
                         .accessibilityLabel("耳机音量，打开系统声音设置")
-                    if state.muted == true {
+                    if let error = audio.error {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                    } else if state.muted == true {
                         Text("已静音").font(.caption).foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    if let error = audio.error {
-                        Text(error).font(.callout).foregroundStyle(.secondary)
-                    }
-                    Text("\(Int((volume * 100).rounded()))%")
-                        .font(.system(size: 13, weight: .medium, design: .rounded)).monospacedDigit()
-                }
+                    Spacer(minLength: 0)
+                    bookmark(state, volume: volume).fixedSize()
+                    Text(percent(volume))
+                        .font(.system(size: 15, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .frame(width: 45, alignment: .trailing)
+                }.frame(height: 22)
                 HStack(spacing: 9) {
                     if let muted = state.muted {
                         Button { audio.apply(.mute(!muted), from: state) } label: {
@@ -258,6 +263,46 @@ struct OutputControls: View {
                 }
             }
         }.frame(height: 52)
+    }
+
+    private func percent(_ value: Float) -> String { "\(Int((value * 100).rounded()))%" }
+
+    private func bookmark(_ state: OutputState, volume: Float) -> some View {
+        HStack(spacing: 0) {
+            if let saved = audio.favoriteVolume {
+                let label = "恢复常用音量 " + percent(saved)
+                Button { audio.restoreVolume(from: state) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bookmark.fill")
+                        Text(percent(saved)).monospacedDigit()
+                    }
+                    .padding(.leading, 8).padding(.trailing, 6).frame(height: 22)
+                    .contentShape(Rectangle())
+                }.help(label).accessibilityLabel(label)
+                Rectangle().fill(tint.opacity(0.28)).frame(width: 1, height: 12)
+                Menu {
+                    Button("将常用音量更新为 " + percent(volume)) { audio.rememberVolume(from: state) }
+                    Divider()
+                    Button("清除常用音量") { audio.forgetVolume() }
+                } label: {
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                        .frame(width: 22, height: 22).contentShape(Rectangle())
+                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("管理常用音量").accessibilityLabel("管理常用音量")
+            } else {
+                Button { audio.rememberVolume(from: state) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bookmark")
+                        Text("记住音量")
+                    }.padding(.horizontal, 8).frame(height: 22).contentShape(Capsule())
+                }.help("将 " + percent(volume) + " 设为常用音量")
+            }
+        }
+        .font(.system(size: 11.5, weight: .medium)).buttonStyle(.plain)
+        .lineLimit(1)
+        .foregroundStyle(tint).tint(tint)
+        .background(tint.opacity(0.09), in: Capsule())
+        .animation(reduced ? nil : .easeOut(duration: 0.18), value: audio.favoriteVolume)
     }
 }
 
@@ -304,8 +349,47 @@ private struct VolumeSlider: NSViewRepresentable {
 
     func updateNSView(_ slider: Control, context: Context) {
         slider.change = change
-        slider.trackFillColor = NSColor(tint)
-        slider.floatValue = value * 100
-        slider.setAccessibilityValueDescription("\(Int((value * 100).rounded()))%")
+        let color = NSColor(tint)
+        if slider.trackFillColor != color { slider.trackFillColor = color }
+        let level = value * 100
+        if slider.floatValue != level { slider.floatValue = level }
+        let label = "\(Int(level.rounded()))%"
+        if slider.accessibilityValueDescription() != label { slider.setAccessibilityValueDescription(label) }
+    }
+}
+
+struct PromptMenu: View {
+    let deadline: Date?
+    let change: (Date?) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Menu {
+            if deadline != nil {
+                Button("立即恢复提示") { change(nil) }
+                Divider()
+            }
+            Section("暂停开盖和连接提示") {
+                ForEach([30, 60, 120], id: \.self) { minutes in
+                    Button(minutes < 60 ? "30 分钟" : "\(minutes / 60) 小时") {
+                        change(Date(timeIntervalSinceNow: Double(minutes * 60)))
+                    }
+                }
+            }
+            Divider()
+            Text("低电量提醒不受影响")
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: deadline == nil ? "bell" : "bell.slash.fill")
+                if let deadline {
+                    Text("暂停至 " + deadline.formatted(.dateTime.hour().minute())).monospacedDigit()
+                } else {
+                    Text("暂停提示")
+                }
+            }
+        }
+        .tint(deadline == nil ? Color.panelSecondary : (scheme == .dark ? .panelMint : .panelAccent))
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help("暂停开盖和连接提示，保留低电量提醒")
     }
 }

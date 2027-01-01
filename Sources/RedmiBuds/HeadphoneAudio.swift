@@ -55,7 +55,7 @@ protocol OutputHardware {
     func headphones() -> [HeadphoneOutput]
     func read(_ device: HeadphoneOutput?) -> OutputState
     func write(_ change: OutputChange, to device: HeadphoneOutput) -> Bool
-    func observe(_ device: HeadphoneOutput?, change: @escaping @MainActor (Bool) -> Void) -> () -> Void
+    @MainActor func observe(_ device: HeadphoneOutput?, change: @escaping @MainActor (Bool) -> Void) -> () -> Void
 }
 
 /// The normal connection watcher stays read-only. Only a visible control
@@ -65,6 +65,9 @@ final class HeadphoneAudio: ObservableObject {
     @Published private(set) var state = OutputState()
     @Published private(set) var switching = false
     @Published private(set) var error: String?
+    @Published private(set) var favoriteVolume: Float?
+    private static let volumeKey = "favoriteHeadphoneVolume"
+    private let preferences: UserDefaults?
     private let hardware: OutputHardware
     private let confirmationDelay: Duration
     private var headset: Headset?
@@ -72,9 +75,14 @@ final class HeadphoneAudio: ObservableObject {
     private var removeListeners: (() -> Void)?
     private var confirmation: Task<Void, Never>?
 
-    init(hardware: OutputHardware = MacAudio(), confirmationDelay: Duration = .milliseconds(1500)) {
+    init(hardware: OutputHardware = MacAudio(), confirmationDelay: Duration = .milliseconds(1500),
+         preferences: UserDefaults? = nil) {
         self.hardware = hardware
         self.confirmationDelay = confirmationDelay
+        self.preferences = preferences
+        if let value = preferences?.object(forKey: Self.volumeKey) as? Float, (0...1).contains(value) {
+            favoriteVolume = value
+        }
     }
 
     deinit {
@@ -92,6 +100,24 @@ final class HeadphoneAudio: ObservableObject {
     }
 
     func reload() { refresh(discover: true) }
+
+    // One explicit preference shared across headphones. No device identifiers
+    // on disk, and neither saving nor reconnecting sends an audio command.
+    func rememberVolume(from displayed: OutputState) {
+        guard displayed == state, let volume = displayed.volume, displayed.allows(.volume(volume)) else { return }
+        preferences?.set(volume, forKey: Self.volumeKey)
+        favoriteVolume = volume
+    }
+
+    func forgetVolume() {
+        preferences?.removeObject(forKey: Self.volumeKey)
+        favoriteVolume = nil
+    }
+
+    func restoreVolume(from displayed: OutputState) {
+        guard let favoriteVolume else { return }
+        apply(.volume(favoriteVolume), from: displayed)
+    }
 
     func stop() {
         removeListeners?()
@@ -124,7 +150,7 @@ final class HeadphoneAudio: ObservableObject {
             confirmation = nil
             if switching { switching = false }
         }
-        error = nil
+        if error != nil { error = nil }
         state = next
     }
 
@@ -149,7 +175,10 @@ final class HeadphoneAudio: ObservableObject {
             refresh(discover: true)
             return
         }
-        error = nil
+        if error != nil { error = nil }
+        // The slider and the device may report the same step repeatedly.
+        // Use the just-validated value, never a potentially stale UI value.
+        if case .volume(let volume) = change, current.volume == volume, current == state { return }
         guard hardware.write(change, to: device) else {
             refresh(discover: true)
             error = change == .useHeadphones ? "未能切换输出" : "未能调整声音"
@@ -172,6 +201,9 @@ final class HeadphoneAudio: ObservableObject {
     }
 
     #if DEBUG
-    func simulate(_ snapshot: OutputState) { state = snapshot }
+    func simulate(_ snapshot: OutputState, favorite: Float? = nil) {
+        state = snapshot
+        favoriteVolume = favorite
+    }
     #endif
 }
