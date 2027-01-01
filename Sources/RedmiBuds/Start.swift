@@ -213,6 +213,7 @@ struct RedmiBudsApp {
             app.finishLaunching()
             switch check {
             case .focus: AppDelegate().checkPanelFocus()
+            case .toggle: AppDelegate().checkPanelToggle()
             case .motion: checkMotion()
             case .product: checkProduct()
             }

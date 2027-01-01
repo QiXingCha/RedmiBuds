@@ -96,7 +96,6 @@ struct PanelProduct: View {
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
-    @State private var appeared = false
     @State private var hover = false
 
     var body: some View {
@@ -104,7 +103,7 @@ struct PanelProduct: View {
         let height: CGFloat = connected ? 128 : 145
         ZStack {
             if model == .redmi8Pro {
-                SoundField(mode: mode, appeared: appeared)
+                SoundField(mode: mode)
             }
             Button(action: action) {
                 Group {
@@ -124,11 +123,8 @@ struct PanelProduct: View {
             .onHover { hover = $0 }
             .scaleEffect(hover && !reduced ? 1.045 : 1)
             .animation(reduced ? nil : .easeOut(duration: 0.18), value: hover)
-            .offset(y: appeared || reduced ? 0 : 7)
-            .animation(reduced ? nil : .spring(response: 0.44, dampingFraction: 0.78), value: appeared)
         }
         .frame(maxWidth: .infinity).frame(height: height)
-        .onAppear { appeared = true }
     }
 }
 
@@ -149,7 +145,6 @@ struct ReadingStyle: ButtonStyle {
 struct BatteryStrip: View {
     let levels: Levels
     var openHistory: ((BatteryHistory.Part) -> Void)?
-    @State private var appeared = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduced
 
@@ -169,7 +164,6 @@ struct BatteryStrip: View {
                 gauge(.box, "airpods.chargingcase")
             }
         }.frame(height: 52)
-        .onAppear { appeared = true }
     }
 
     private var separator: some View {
@@ -194,11 +188,10 @@ struct BatteryStrip: View {
         let content = HStack(spacing: 8) {
             ZStack {
                 Circle().stroke(.primary.opacity(0.10), lineWidth: 3)
-                Circle().trim(from: 0, to: appeared || reduced ? fill : 0)
+                Circle().trim(from: 0, to: fill)
                     .stroke(tint(cell), style: StrokeStyle(lineWidth: 3, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .animation(reduced ? nil : .easeInOut(duration: 0.28), value: cell)
-                    .animation(reduced ? nil : .easeOut(duration: 0.36), value: appeared)
                 Image(systemName: charging ? "bolt.fill" : symbol)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(charging ? tint(cell) : Color.primary.opacity(cell == nil ? 0.35 : 0.78))
@@ -227,6 +220,7 @@ struct BatteryStrip: View {
 
 struct OutputControls: View {
     @ObservedObject var audio: HeadphoneAudio
+    let checking: Bool
     @Environment(\.accessibilityReduceMotion) private var reduced
     let openSound: () -> Void
     @Environment(\.colorScheme) private var scheme
@@ -277,7 +271,8 @@ struct OutputControls: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("声音输出").fontWeight(.semibold)
-                        Text(audio.error ?? state.currentName ?? (state.isCurrent ? "使用系统调节音量" : "暂未识别耳机输出"))
+                        let fallback = state.isCurrent ? "使用系统调节音量" : "暂未识别耳机输出"
+                        Text(audio.error ?? state.currentName ?? (checking ? "正在确认声音输出…" : fallback))
                             .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).font(.callout)
                     }
                     Spacer(minLength: 0)

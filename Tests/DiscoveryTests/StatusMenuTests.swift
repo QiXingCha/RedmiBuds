@@ -10,10 +10,11 @@ final class StatusMenuTests: XCTestCase {
                                windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)
         }
         XCTAssertTrue(StatusMenu.requested(by: mouse(.rightMouseUp)))
-        XCTAssertTrue(StatusMenu.requested(by: mouse(.leftMouseUp, [.control, .shift])))
+        XCTAssertTrue(StatusMenu.requested(by: mouse(.leftMouseDown, [.control, .shift])))
+        XCTAssertFalse(StatusMenu.requested(by: mouse(.leftMouseDown)))
         XCTAssertFalse(StatusMenu.requested(by: mouse(.leftMouseUp)))
-        XCTAssertFalse(StatusMenu.requested(by: mouse(.leftMouseUp, .command)))
-        XCTAssertFalse(StatusMenu.requested(by: mouse(.leftMouseDown, .control)))
+        XCTAssertFalse(StatusMenu.requested(by: mouse(.leftMouseDown, .command)))
+        XCTAssertFalse(StatusMenu.requested(by: mouse(.leftMouseUp, .control)))
         XCTAssertFalse(StatusMenu.requested(by: nil))
     }
 

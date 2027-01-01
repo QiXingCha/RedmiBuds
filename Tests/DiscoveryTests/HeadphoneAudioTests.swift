@@ -135,6 +135,29 @@ final class HeadphoneAudioTests: XCTestCase {
         XCTAssertEqual(driver.observed, 0)
     }
 
+    @MainActor func testReopeningRevalidatesAudioWithoutPublishingAnEmptyFrame() async {
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver)
+        audio.show(first, paired: [first])
+        defer { audio.stop() }
+        let reads = driver.reads
+        var frames = [OutputState]()
+        let subscription = audio.$state.dropFirst().sink { frames.append($0) }
+        defer { subscription.cancel() }
+        for _ in 0..<12 {
+            audio.suspend()
+            XCTAssertEqual(driver.observed, 0)
+            audio.show(first, paired: [first])
+            XCTAssertEqual(driver.observed, 1)
+        }
+        XCTAssertEqual(driver.reads, reads + 12)
+        XCTAssertTrue(frames.isEmpty)
+        audio.suspend()
+        driver.level = 0.18
+        audio.show(first, paired: [first])
+        XCTAssertEqual(frames.map(\.volume), [0.18])
+    }
+
     @MainActor func testMuteAndVolumeReflectTheDeviceAndNeverImplicitlyUnmute() async {
         let driver = SimulatedAudio()
         let audio = HeadphoneAudio(hardware: driver)

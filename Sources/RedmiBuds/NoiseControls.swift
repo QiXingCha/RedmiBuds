@@ -5,15 +5,13 @@ import BudsCore
 /// link, microphone or repeating animation runs while the panel is idle.
 struct SoundField: View {
     let mode: NoiseMode?
-    let appeared: Bool
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let active = reduced || appeared
         let weights = AnimatablePair<CGFloat, CGFloat>(
-            active && mode == .cancellation ? 1 : 0,
-            active && mode == .transparency ? 1 : 0)
+            mode == .cancellation ? 1 : 0,
+            mode == .transparency ? 1 : 0)
         Waves(animatableData: weights, tint: scheme == .dark ? .panelMint : .panelAccent)
             .frame(height: 70).padding(.horizontal, 12)
             .opacity(mode == nil ? 0.21 : 0.76)

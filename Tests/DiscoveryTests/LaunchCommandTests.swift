@@ -14,7 +14,8 @@ final class LaunchCommandTests: XCTestCase {
         XCTAssertEqual(LaunchCommand(["-h"]), .help)
         XCTAssertEqual(LaunchCommand(["--check-resources"]), .checkResources)
         for request in [["--render"], ["--render-panels", ""], ["--render", "--preview"],
-                        ["--check-product", "--diagnose"], ["--check-unknown"], ["--render-card", "work"],
+                        ["--check-product", "--diagnose"], ["--check-panel-toggle", "--preview"],
+                        ["--check-unknown"], ["--render-card", "work"],
                         ["--render-controls", "work", "other"], ["--check-resources", "unused"]] {
             XCTAssertEqual(LaunchCommand(request), .invalid, String(describing: request))
         }
@@ -23,13 +24,16 @@ final class LaunchCommandTests: XCTestCase {
     func testDebugExportsAreUnavailableInThePackagedBuild() {
         let export = LaunchCommand(["--render-panels", "work/离线 预览"])
         let check = LaunchCommand(["--check-motion"])
+        let toggle = LaunchCommand(["--check-panel-toggle"])
         #if DEBUG
         XCTAssertEqual(export, .render(.panels, "work/离线 预览"))
         XCTAssertEqual(check, .check(.motion))
+        XCTAssertEqual(toggle, .check(.toggle))
         XCTAssertTrue(ProductResource.validate())
         #else
         XCTAssertEqual(export, .invalid)
         XCTAssertEqual(check, .invalid)
+        XCTAssertEqual(toggle, .invalid)
         #endif
     }
 }

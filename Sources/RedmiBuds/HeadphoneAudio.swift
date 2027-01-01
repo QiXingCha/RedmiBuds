@@ -93,7 +93,9 @@ final class HeadphoneAudio: ObservableObject {
     func show(_ target: Headset?, paired: [Headset]) {
         guard let target, target.address == nil || paired.contains(target) else { stop(); return }
         guard headset != target || self.paired != paired else { return }
-        stop()
+        // Revalidate the route synchronously before accepting input. Avoid
+        // replacing an unchanged dashboard snapshot with an empty frame first.
+        suspend()
         headset = target
         self.paired = paired
         reload()
