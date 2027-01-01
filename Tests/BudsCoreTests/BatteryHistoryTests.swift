@@ -61,11 +61,60 @@ final class BatteryHistoryTests: XCTestCase {
         XCTAssertEqual(watch.history.parts, [.left, .right, .combined])
         watch.receive(normal, at: 120)
         XCTAssertEqual(watch.history.parts, [.left, .right, .combined, .box])
+        let main = try XCTUnwrap(watch.history.extremes(for: .combined))
+        XCTAssertEqual(main.low.index, 0)
+        XCTAssertEqual(main.high.index, 0)
+        XCTAssertEqual(main.high.percent, 67)
+        XCTAssertEqual(watch.history.extremes(for: .left)?.low.index, 1)
         XCTAssertNil(BatteryHistory.Part.left.cell(in: combined))
         XCTAssertNil(BatteryHistory.Part.combined.cell(in: charging))
         XCTAssertEqual(BatteryHistory.Part.right.cell(in: charging)?.percent, 100)
         XCTAssertEqual(BatteryHistory.Part.right.cell(in: charging)?.charging, true)
         XCTAssertEqual(BatteryHistory.Part.left.cell(in: charging)?.percent, 0)
+    }
+
+    func testExtremesUseLatestTiesAndSkipGapsAndMissingParts() throws {
+        var watch = BatteryWatch()
+        XCTAssertNil(watch.history.extremes(for: .box))
+        watch.receive(charging, at: 0)
+        watch.receive(normal, at: 60)
+        watch.miss(at: 120)
+        watch.receive(charging, at: 180)
+        watch.receive(normal, at: 600)
+        watch.receive(Levels([255, 255, 128 + 87])!, at: 660)
+
+        let left = try XCTUnwrap(watch.history.extremes(for: .left))
+        XCTAssertEqual(left.part, .left)
+        XCTAssertEqual(left.low.index, 2)
+        XCTAssertEqual(left.low.percent, 0)
+        XCTAssertEqual(left.high.index, 3)
+        XCTAssertEqual(left.high.percent, 86)
+        XCTAssertEqual(watch.history.extremes(for: .right)?.high.percent, 100)
+        XCTAssertEqual(watch.history.extremes(for: .box)?.high.percent, 87)
+        XCTAssertEqual(watch.history.extremes(for: .box)?.low.index, 3)
+        XCTAssertNil(watch.history.extremes(for: .combined))
+    }
+
+    func testPartsAndExtremesMatchRetainedSamplesAfterReplacementEvictionAndReset() {
+        var watch = BatteryWatch()
+        let single = Levels([255, 10, 255])!
+        for i in 0..<600 {
+            let time = Double(i * 2)
+            watch.receive(i % 275 == 0 ? normal : single, at: time)
+            if i % 9 == 0 { watch.receive(charging, at: time) }
+            let history = watch.history
+            let expected = BatteryHistory.Part.allCases.filter { part in
+                history.samples.contains { part.cell(in: $0.levels) != nil }
+            }
+            XCTAssertEqual(history.parts, expected)
+            XCTAssertEqual(history.extremes(for: .box) != nil, expected.contains(.box))
+        }
+        let snapshot = watch.history
+        watch.receive(single, at: 0)
+        XCTAssertEqual(watch.history.parts, [.right])
+        XCTAssertNil(watch.history.extremes(for: .left))
+        XCTAssertEqual(snapshot.parts, [.left, .right, .box])
+        XCTAssertEqual(snapshot.extremes(for: .box)?.low.index, 550 - 360)
     }
 
     func testHistoryIsBoundedAndDropsObsoleteComponents() {

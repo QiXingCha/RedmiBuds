@@ -34,20 +34,33 @@ public struct BatteryHistory {
     private static let capacity = 240
     public private(set) var samples: [Sample] = []
     public private(set) var parts: [Part] = []
+    private var counts = Array(repeating: 0, count: Part.allCases.count)
 
     mutating func append(_ levels: Levels, at time: TimeInterval, date: Date, afterFailure: Bool) {
+        var removed: Levels?
         if let last = samples.last {
-            if time < last.time { samples.removeAll(keepingCapacity: true) }
-            else if time == last.time { samples.removeLast() }
+            if time < last.time { self = BatteryHistory() }
+            else if time == last.time { removed = samples.removeLast().levels }
         }
         // Leave gaps after failed queries and pauses longer than even the
         // slowest normal refresh interval (five minutes plus tolerance).
         let join = !afterFailure && samples.last.map { time - $0.time <= 360 } == true
-        if samples.count == Self.capacity { samples.removeFirst() }
+        if samples.count == Self.capacity { removed = samples.removeFirst().levels }
         samples.append(Sample(levels: levels, time: time, date: date, joinsPrevious: join))
-        // Compute once per reading, not once per cursor movement. Include
-        // replacements and evictions so obsolete legend entries disappear.
-        parts = Part.allCases.filter { part in samples.contains { part.cell(in: $0.levels) != nil } }
+        // A missing component (often the combined reading) used to require
+        // a full scan on every append. Count only changes at the two ends.
+        var changed = false
+        for (index, part) in Part.allCases.enumerated() {
+            let present = part.cell(in: levels) != nil
+            let dropped = removed.flatMap { part.cell(in: $0) } != nil
+            guard present != dropped else { continue }
+            let wasEmpty = counts[index] == 0
+            counts[index] += present ? 1 : -1
+            if wasEmpty || counts[index] == 0 { changed = true }
+        }
+        if changed {
+            parts = zip(Part.allCases, counts).compactMap { $1 > 0 ? $0 : nil }
+        }
     }
 
     public var duration: TimeInterval {
@@ -58,6 +71,26 @@ public struct BatteryHistory {
     public func position(of sample: Sample) -> Double {
         guard let first = samples.first, duration > 0 else { return 0.5 }
         return (sample.time - first.time) / duration
+    }
+
+    public struct Extremes {
+        public let part: Part
+        public let low: (index: Int, percent: Int)
+        public let high: (index: Int, percent: Int)
+    }
+
+    /// Indices belong to this snapshot. Prefer the most recent occurrence
+    /// on a plateau, including across gaps, without filling missing values.
+    public func extremes(for part: Part) -> Extremes? {
+        var low: (index: Int, percent: Int)?
+        var high: (index: Int, percent: Int)?
+        for (index, sample) in samples.enumerated() {
+            guard let value = part.cell(in: sample.levels)?.percent else { continue }
+            if value <= (low?.percent ?? value) { low = (index, value) }
+            if value >= (high?.percent ?? value) { high = (index, value) }
+        }
+        guard let low, let high else { return nil }
+        return Extremes(part: part, low: low, high: high)
     }
 
     private func lowerBound(_ target: TimeInterval) -> Int {

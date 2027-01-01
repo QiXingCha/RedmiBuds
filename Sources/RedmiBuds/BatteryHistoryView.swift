@@ -49,6 +49,27 @@ struct BatteryHistoryView: View {
     let reading: Bool
     let failed: Bool
     var demo = false
+    @State var focus: BatteryHistory.Part? = nil
+
+    // A scrub changes only the child view. Derive extrema from the same
+    // snapshot as its buttons, without scanning the log per pointer event.
+    var body: some View {
+        HistoryReadings(history: history, automatic: automatic, reading: reading, failed: failed,
+                        demo: demo, extremes: focus.flatMap(history.extremes(for:)), focus: $focus)
+            .onChange(of: history.parts) { parts in
+                if let focus, !parts.contains(focus) { self.focus = nil }
+            }
+    }
+}
+
+private struct HistoryReadings: View {
+    let history: BatteryHistory
+    let automatic: Bool
+    let reading: Bool
+    let failed: Bool
+    let demo: Bool
+    let extremes: BatteryHistory.Extremes?
+    @Binding var focus: Part?
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -84,7 +105,7 @@ struct BatteryHistoryView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            VStack(spacing: 12) {
+            VStack(spacing: samples.count > 1 ? 8 : 12) {
                 if samples.count > 1 {
                     let index = cursorIndex
                     let pinned = referenceTime.flatMap(history.index(at:))
@@ -92,6 +113,7 @@ struct BatteryHistoryView: View {
                     let selected = samples[index]
                     comparison(reference, selected: selected, pinned: pinned != nil)
                     legend(selected, reference: reference)
+                    rangeBar(index)
                     plot(selected, reference: reference)
                     scrubber(index)
                 } else {
@@ -103,28 +125,24 @@ struct BatteryHistoryView: View {
                     if let sample = samples.first {
                         legend(sample, reference: nil)
                         placeholder
-                        Text(clock(sample.date, seconds: true)).monospacedDigit()
+                        clock(sample.date, seconds: true).monospacedDigit()
                     } else {
                         placeholder
                     }
                 }
             }
             .padding(16).frame(maxWidth: .infinity).panelGroup()
-            HStack(spacing: 5) {
-                if samples.count > 1 { Text("\(samples.count) 次读数 ·") }
-                Text(status)
-            }.font(.callout).foregroundStyle(Color.panelSecondary)
+            Text(status).font(.callout).foregroundStyle(Color.panelSecondary)
         }
     }
 
     private func comparison(_ reference: BatteryHistory.Sample, selected: BatteryHistory.Sample,
                             pinned: Bool) -> some View {
-        let time = clock(reference.date, seconds: true)
         let seconds = Int(abs(selected.time - reference.time))
         let interval = seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分钟"
         return HStack(spacing: 5) {
             Text("基准").foregroundStyle(Color.panelSecondary).fixedSize()
-            Text(time).fontWeight(.semibold).monospacedDigit().fixedSize()
+            clock(reference.date, seconds: true).fontWeight(.semibold).monospacedDigit().fixedSize()
             Text("· 相隔 " + interval).font(.callout).monospacedDigit()
                 .foregroundStyle(Color.panelSecondary).lineLimit(1).minimumScaleFactor(0.85)
             Spacer(minLength: 0)
@@ -161,35 +179,110 @@ struct BatteryHistoryView: View {
                 (change > 0 ? "增加" : "减少") + amount + " 个百分点")
     }
 
+    private var focusAnimation: Animation? { reduced ? nil : .easeOut(duration: 0.18) }
+
     private func legend(_ sample: BatteryHistory.Sample, reference: BatteryHistory.Sample?) -> some View {
-        HStack(spacing: 0) {
-            ForEach(history.parts, id: \.self) { part in
-                let cell = part.cell(in: sample.levels)
-                let value = cell.map { "\($0.percent)%" } ?? "—"
-                let charging = cell?.charging == true
-                let change = reference.flatMap { sample.change(for: part, relativeTo: $0) }
-                let (delta, detail) = difference(change)
-                VStack(spacing: 3) {
-                    HStack(spacing: 3) {
-                        Image(systemName: part.symbol).font(.system(size: 8))
-                            .foregroundStyle(part.color(scheme == .dark))
-                        Text(part.rawValue).font(.system(size: 12, weight: .medium))
-                        if charging { Image(systemName: "bolt.fill").font(.caption) }
+        HStack(spacing: 4) {
+            ForEach(Array(history.parts.enumerated()), id: \.element) { index, part in
+                let selected = extremes?.part == part
+                let label = readingLabel(part, sample: sample, reference: reference)
+                if reference != nil {
+                    Button { focus = selected ? nil : part } label: {
+                        let ink = part.color(scheme == .dark)
+                        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        label.padding(.vertical, 5)
+                            .background(ink.opacity(selected ? 0.11 : 0), in: shape)
+                            .overlay(shape.strokeBorder(ink.opacity(selected ? 0.6 : 0)))
+                            .contentShape(Rectangle())
+                            .animation(focusAnimation, value: selected)
                     }
-                    Text(value).font(.system(size: 22, weight: .semibold, design: .rounded))
-                        .monospacedDigit().foregroundStyle(cell == nil ? Color.secondary : .primary)
-                    if reference != nil {
-                        Text(delta).font(.system(size: 11.5, weight: .medium, design: .rounded))
-                            .monospacedDigit().foregroundStyle(Color.panelSecondary)
-                    }
+                    .buttonStyle(ReadingStyle())
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .help(selected ? "显示全部曲线" : "聚焦" + part.rawValue + "，查看最低和最高电量")
+                } else {
+                    label
                 }
-                .frame(maxWidth: .infinity)
-                .help(reference == nil ? part.rawValue : detail)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(part.rawValue + (cell == nil ? "暂无读数" : value) + (charging ? "，正在充电" : "")
-                                    + (reference == nil ? "" : "，" + detail))
             }
         }
+    }
+
+    private func readingLabel(_ part: Part, sample: BatteryHistory.Sample,
+                              reference: BatteryHistory.Sample?) -> some View {
+        let cell = part.cell(in: sample.levels)
+        let value = cell.map { "\($0.percent)%" } ?? "—"
+        let charging = cell?.charging == true
+        let change = reference.flatMap { sample.change(for: part, relativeTo: $0) }
+        let (delta, detail) = difference(change)
+        return VStack(spacing: 3) {
+            HStack(spacing: 3) {
+                Image(systemName: part.symbol).font(.system(size: 8))
+                    .foregroundStyle(part.color(scheme == .dark))
+                Text(part.rawValue).font(.system(size: 12, weight: .medium))
+                if charging { Image(systemName: "bolt.fill").font(.caption) }
+            }
+            Text(value).font(.system(size: 22, weight: .semibold, design: .rounded))
+                .monospacedDigit().foregroundStyle(cell == nil ? Color.secondary : .primary)
+            if reference != nil {
+                Text(delta).font(.system(size: 11.5, weight: .medium, design: .rounded))
+                    .monospacedDigit().foregroundStyle(Color.panelSecondary)
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(0.86)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(part.rawValue + (cell == nil ? "暂无读数" : value) + (charging ? "，正在充电" : "")
+                            + (reference == nil ? "" : "，" + detail))
+    }
+
+    private func rangeBar(_ index: Int) -> some View {
+        HStack(spacing: 6) {
+            if let extremes {
+                let ink = extremes.part.color(scheme == .dark)
+                jump("最低", extremes.low, up: false, selected: index == extremes.low.index, ink: ink)
+                jump("最高", extremes.high, up: true, selected: index == extremes.high.index, ink: ink)
+                Spacer(minLength: 0)
+                Button { focus = nil } label: {
+                    Label("全部", systemImage: "xmark.circle.fill")
+                        .frame(height: 24).contentShape(Rectangle())
+                }
+                .foregroundStyle(Color.panelSecondary)
+                .keyboardShortcut("0", modifiers: .command)
+                .accessibilityLabel("显示全部曲线")
+            } else {
+                Text("\(samples.count) 次读数").monospacedDigit()
+                Spacer()
+                Text("点选上方电量查看高低点")
+            }
+        }
+        .frame(height: 24).font(.callout).buttonStyle(.plain)
+        .foregroundStyle(Color.panelSecondary)
+        .animation(focusAnimation, value: extremes?.part)
+    }
+
+    private func jump(_ label: String, _ point: (index: Int, percent: Int), up: Bool,
+                      selected: Bool, ink: Color) -> some View {
+        Button {
+            select(point.index)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: up ? "arrow.up" : "arrow.down").font(.caption.weight(.semibold))
+                Text(label)
+                Text("\(point.percent)%").fontWeight(.semibold).monospacedDigit()
+            }
+            .foregroundStyle(ink).padding(.horizontal, 8).frame(height: 24)
+            .background(ink.opacity(0.09), in: Capsule())
+            .overlay(Capsule().strokeBorder(ink.opacity(selected ? 0.55 : 0)))
+            .contentShape(Capsule())
+        }
+        .keyboardShortcut(up ? .upArrow : .downArrow, modifiers: [])
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityLabel("跳到" + label + "电量，\(point.percent)%")
+        .help("跳到最近一次" + label + "电量")
+    }
+
+    private func traceOpacity(_ part: Part) -> Double {
+        extremes == nil || extremes?.part == part ? 1 : 0.16
     }
 
     private func plot(_ sample: BatteryHistory.Sample, reference: BatteryHistory.Sample) -> some View {
@@ -210,7 +303,13 @@ struct BatteryHistoryView: View {
                         Rectangle().fill(tint.opacity(0.065))
                             .frame(width: abs(x - start)).offset(x: min(x, start))
                             .animation(reduced ? nil : .easeOut(duration: 0.2), value: reference.time)
-                        BatteryTraces(history: history).equatable()
+                        PlotGrid()
+                        ForEach(history.parts, id: \.self) { part in
+                            BatteryTrace(history: history, part: part).equatable()
+                                .opacity(traceOpacity(part))
+                                .zIndex(extremes?.part == part ? 1 : 0)
+                                .animation(focusAnimation, value: extremes?.part)
+                        }
                         Path { path in
                             path.move(to: CGPoint(x: 0, y: 0))
                             path.addLine(to: CGPoint(x: 0, y: size.height))
@@ -224,6 +323,9 @@ struct BatteryHistoryView: View {
                                 Image(systemName: part.symbol).font(.system(size: 9))
                                     .foregroundStyle(part.color(scheme == .dark))
                                     .position(x: x, y: size.height * (1 - CGFloat(cell.percent) / 100))
+                                    .opacity(traceOpacity(part))
+                                    .zIndex(extremes?.part == part ? 1 : 0)
+                                    .animation(focusAnimation, value: extremes?.part)
                             }
                         }
                     }
@@ -247,12 +349,12 @@ struct BatteryHistoryView: View {
                     }
                 }.padding(.vertical, 7)
             }
-            .frame(height: 132)
+            .frame(height: 106)
             HStack {
                 if let first = samples.first, let last = samples.last {
-                    Text(clock(first.date, seconds: history.duration < 60))
+                    clock(first.date, seconds: history.duration < 60)
                     Spacer()
-                    Text(clock(last.date, seconds: history.duration < 60))
+                    clock(last.date, seconds: history.duration < 60)
                 }
             }.padding(.leading, 39)
         }
@@ -261,9 +363,9 @@ struct BatteryHistoryView: View {
         .accessibilityHidden(true)
     }
 
-    private func clock(_ date: Date, seconds: Bool) -> String {
+    private func clock(_ date: Date, seconds: Bool) -> Text {
         let style = Date.FormatStyle().hour().minute()
-        return date.formatted(seconds ? style.second() : style)
+        return Text(date, format: seconds ? style.second() : style)
     }
 
     private func select(_ i: Int) {
@@ -280,7 +382,7 @@ struct BatteryHistoryView: View {
             let latest = index == samples.count - 1
             Button { select(samples.count - 1) } label: {
                 HStack(spacing: 7) {
-                    Text(clock(samples[index].date, seconds: true)).fontWeight(.medium)
+                    clock(samples[index].date, seconds: true).fontWeight(.medium)
                     Text(latest ? "最新" : "回到最新").font(.callout)
                         .foregroundStyle(scheme == .dark ? Color.panelMint : .panelAccent)
                 }.monospacedDigit().contentShape(Rectangle())
@@ -292,20 +394,9 @@ struct BatteryHistoryView: View {
     }
 }
 
-/// The static traces never depend on the scrub position. The cursor and
-/// selected marks move independently without rebuilding any paths.
-private struct BatteryTraces: View, Equatable {
-    let history: BatteryHistory
-    @Environment(\.colorScheme) private var scheme
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.history.samples == rhs.history.samples
-    }
-
+private struct PlotGrid: View {
     var body: some View {
-        Canvas { context, bounds in
-            let size = CGSize(width: bounds.width - 6, height: bounds.height - 6)
-            context.translateBy(x: 3, y: 3)
+        Canvas { context, size in
             for i in 0...4 {
                 var rule = Path()
                 let y = size.height * CGFloat(i) / 4
@@ -314,23 +405,40 @@ private struct BatteryTraces: View, Equatable {
                 context.stroke(rule, with: .color(.primary.opacity(0.13)),
                                style: StrokeStyle(lineWidth: 1, dash: i.isMultiple(of: 2) ? [] : [3, 4]))
             }
-            for part in history.parts {
-                var line = Path(), dots = Path()
-                var previous = false
-                for sample in history.samples {
-                    guard let cell = part.cell(in: sample.levels) else { previous = false; continue }
-                    let x = size.width * history.position(of: sample)
-                    let y = size.height * (1 - CGFloat(cell.percent) / 100)
-                    let point = CGPoint(x: x, y: y)
-                    if previous && sample.joinsPrevious { line.addLine(to: point) }
-                    else { line.move(to: point) }
-                    dots.addEllipse(in: CGRect(x: x - 1.6, y: y - 1.6, width: 3.2, height: 3.2))
-                    previous = true
-                }
-                let ink = GraphicsContext.Shading.color(part.color(scheme == .dark))
-                context.stroke(line, with: ink, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                context.fill(dots, with: ink)
+        }
+    }
+}
+
+/// Keep each path independent of hover, selection and focus. Fading a
+/// neighbouring trace only changes its layer opacity.
+private struct BatteryTrace: View, Equatable {
+    let history: BatteryHistory
+    let part: Part
+    @Environment(\.colorScheme) private var scheme
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.part == rhs.part && lhs.history.samples == rhs.history.samples
+    }
+
+    var body: some View {
+        Canvas { context, bounds in
+            let size = CGSize(width: bounds.width - 6, height: bounds.height - 6)
+            context.translateBy(x: 3, y: 3)
+            var line = Path(), dots = Path()
+            var previous = false
+            for sample in history.samples {
+                guard let cell = part.cell(in: sample.levels) else { previous = false; continue }
+                let x = size.width * history.position(of: sample)
+                let y = size.height * (1 - CGFloat(cell.percent) / 100)
+                let point = CGPoint(x: x, y: y)
+                if previous && sample.joinsPrevious { line.addLine(to: point) }
+                else { line.move(to: point) }
+                dots.addEllipse(in: CGRect(x: x - 1.6, y: y - 1.6, width: 3.2, height: 3.2))
+                previous = true
             }
+            let ink = GraphicsContext.Shading.color(part.color(scheme == .dark))
+            context.stroke(line, with: ink, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+            context.fill(dots, with: ink)
         }
         .padding(-3) // Keep the 0% and 100% strokes inside the drawing surface.
     }

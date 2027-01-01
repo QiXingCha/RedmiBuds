@@ -31,8 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private var attempt: DispatchWorkItem?
     private var quietUntil: TimeInterval = 0
     private var panel: NSPopover?
-    private enum Page {
-        case dashboard, settings, history, historyPreview
+    private enum Page: Equatable {
+        case dashboard, settings, history(BatteryHistory.Part?), historyPreview
         static let animation = Animation.timingCurve(0.24, 0.74, 0.25, 1, duration: 0.28)
     }
     @Published private var page: Page = .dashboard
@@ -316,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         }
         let connected = classic.connected
         let changed = selected != classic.selected
-        if page == .history && (changed || !connected) { page = .dashboard }
+        if case .history = page, changed || !connected { page = .dashboard }
         let priorLearning = radio.isLearning
         radio.update(selected: classic.selected, paired: classic.paired, connected: connected)
         if (priorLearning && !radio.isLearning) || (inGuide && !radio.canLearn) { popup.hide() }
@@ -596,7 +596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                 ZStack(alignment: .top) {
                     switch app.page {
                     case .dashboard: dashboard.transition(transition(.leading))
-                    case .history: history.transition(transition(.trailing))
+                    case .history(let part): history(part).transition(transition(.trailing))
                     case .settings, .historyPreview:
                         ZStack(alignment: .top) {
                             if app.page == .settings {
@@ -664,16 +664,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                     PanelIcon(label: "返回", symbol: "chevron.left") { navigate(to: back) }
                         .keyboardShortcut("[", modifiers: .command)
                     Spacer()
-                    if app.page == .history { refreshButton }
+                    if case .history = app.page { refreshButton }
                 }
             }
         }
 
-        private var history: some View {
+        private func history(_ part: BatteryHistory.Part?) -> some View {
             VStack(spacing: 14) {
                 pageHeader("电量记录")
                 BatteryHistoryView(history: battery.watch.history, automatic: battery.watch.enabled,
-                                   reading: battery.reading, failed: battery.watch.lastReadFailed)
+                                   reading: battery.reading, failed: battery.watch.lastReadFailed, focus: part)
             }
         }
 
@@ -695,7 +695,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                     PanelIcon(label: "设置", symbol: "gearshape") { navigate(to: .settings) }
                         .keyboardShortcut(",", modifiers: .command)
                     if canRefresh {
-                        PanelIcon(label: "电量记录", symbol: "chart.xyaxis.line") { navigate(to: .history) }
+                        PanelIcon(label: "电量记录", symbol: "chart.xyaxis.line") { navigate(to: .history(nil)) }
                             .keyboardShortcut("y", modifiers: .command)
                         refreshButton
                     }
@@ -730,7 +730,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
 
         @ViewBuilder private var batteryRow: some View {
             if let levels = app.levels {
-                BatteryStrip(levels: levels)
+                BatteryStrip(levels: levels, openHistory: canRefresh && !learning ? { part in
+                    navigate(to: .history(part))
+                } : nil)
             } else {
                 HStack(spacing: 8) {
                     let card = app.cardBattery
@@ -875,7 +877,8 @@ extension AppDelegate {
         _ = presence.setConnected(linked, at: uptime)
         if name == "settings" { page = .settings }
         else if name == "history-preview" { page = .historyPreview }
-        else { page = name.hasPrefix("history") ? .history : .dashboard }
+        else if name == "history-focus" { page = .history(.box) }
+        else { page = name.hasPrefix("history") ? .history(nil) : .dashboard }
         prompts.setPause(until: name == "snoozed" ? Date(timeIntervalSinceNow: 3600) : nil)
         var levels = Levels([86, 92, 74])
         if name == "history-empty" { levels = nil }
@@ -899,7 +902,9 @@ extension AppDelegate {
         broadcast = name == "nearby" ? levels.map { ($0, uptime) } : nil
         battery.simulateMode(mode, levels: linked && !audioOnly ? levels : nil,
                              error: name == "error" ? "模式未变，请戴好两只耳机再试" : nil, alert: .twenty)
-        if name == "history" || name == "history-mixed" { battery.simulateHistory(mixed: name == "history-mixed") }
+        if ["history", "history-mixed", "history-focus"].contains(name) {
+            battery.simulateHistory(mixed: name != "history")
+        }
         let device = HeadphoneOutput(id: 12, uid: address + ":output", model: model)
         if name == "speaker" {
             audio.simulate(OutputState(device: device, currentID: 20, currentName: "MacBook Pro 扬声器", canSwitch: true))
@@ -929,7 +934,7 @@ extension AppDelegate {
         try withPanelPreview(pair, dark: false) { view in
             try savePanelFrame(view, to: folder.appendingPathComponent("overview.png"))
         }
-        for name in ["connected", "history", "history-mixed", "history-one", "history-empty", "history-preview", "snoozed",
+        for name in ["connected", "history", "history-mixed", "history-focus", "history-one", "history-empty", "history-preview", "snoozed",
                      "transparent", "off", "speaker", "unavailable", "low", "charging",
                      "case", "single", "other", "error", "settings", "idle", "nearby", "unpaired", "permission",
                      "disabled", "choose", "audio-only", "audio-permission"] {
@@ -966,8 +971,8 @@ extension AppDelegate {
             precondition(window.firstResponder === window)
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
             precondition(panel.isShown && window.firstResponder === window && page == .dashboard)
-            func shortcut(_ key: String, _ code: UInt16) -> Bool {
-                let handled = sendKey(key, code, to: window)
+            func shortcut(_ key: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = .command) -> Bool {
+                let handled = sendKey(key, code, to: window, modifiers: modifiers)
                 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
                 return handled
             }
@@ -996,8 +1001,10 @@ extension AppDelegate {
             if example == "connected" {
                 guard shortcut("r", 15) else { print("刷新快捷键未生效"); exit(6) }
                 battery.simulateHistory()
-                guard shortcut("y", 16), page == .history,
-                      shortcut("d", 2), shortcut("d", 2),
+                guard shortcut("y", 16), page == .history(nil),
+                      shortcut("1", 18), shortcut("\u{F700}", 126, [.function, .numericPad]),
+                      shortcut("d", 2), shortcut("\u{F701}", 125, [.function, .numericPad]),
+                      shortcut("0", 29), shortcut("d", 2),
                       let view = panel.contentViewController?.view,
                       view.bounds.height >= view.fittingSize.height - 1,
                       shortcut("r", 15), shortcut("[", 33), page == .dashboard else {
@@ -1041,13 +1048,13 @@ extension AppDelegate {
         battery.onNoiseChange = { [weak self] in self?.objectWillChange.send() }
         battery.simulateMode(.off)
         try withPanelPreview(Controls(app: self), dark: false) { view in
-            for i in 0..<220 {
+            for i in 0..<260 {
                 if i == 10 { battery.simulateMode(.transparency) }
                 if i == 42 { battery.simulateMode(.cancellation) }
                 if i == 76 { battery.simulateMode(.off) }
-                if i == 100 || i == 139 || i == 179 || i == 198 {
+                if i == 100 || i == 139 || i == 219 || i == 238 {
                     withAnimation(Page.animation) {
-                        page = i == 139 ? .historyPreview : (i == 198 ? .dashboard : .settings)
+                        page = i == 139 ? .historyPreview : (i == 238 ? .dashboard : .settings)
                     }
                 }
                 if let window = view.window {
@@ -1055,6 +1062,10 @@ extension AppDelegate {
                         _ = sendKey("\u{F702}", 123, to: window, modifiers: [.function, .numericPad])
                     }
                     if i == 162 { _ = sendKey("d", 2, to: window) }
+                    if i == 179 { _ = sendKey("3", 20, to: window) }
+                    if i == 190 { _ = sendKey("\u{F701}", 125, to: window, modifiers: [.function, .numericPad]) }
+                    if i == 200 { _ = sendKey("\u{F700}", 126, to: window, modifiers: [.function, .numericPad]) }
+                    if i == 210 { _ = sendKey("0", 29, to: window) }
                 }
                 let next = Date(timeIntervalSinceNow: 1.0 / 25)
                 try autoreleasepool {
