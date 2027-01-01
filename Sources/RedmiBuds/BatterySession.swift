@@ -1,5 +1,4 @@
 import Foundation
-import IOBluetooth
 import BudsCore
 
 /// All reads for one paired headset share a single cancellable cycle. Only the
@@ -8,7 +7,6 @@ import BudsCore
 @MainActor
 final class BatterySession {
     private var query: MiWearClient?
-    private var device: IOBluetoothDevice?
     private var headset: Headset?
     private var paused = false
     private var cycle: Task<Void, Never>?
@@ -17,8 +15,10 @@ final class BatterySession {
     private var checkingHint = false
     private var releaseTimer: Timer?
     private let idleDelay: TimeInterval
+    private let systemRead: (String, BudsModel) async -> Levels?
     var controlsVisible = false {
         didSet {
+            guard controlsVisible != oldValue else { return }
             if !controlsVisible { cancelHint() }
             scheduleRelease()
         }
@@ -65,6 +65,19 @@ final class BatterySession {
         }
         onNoiseChange()
     }
+    func simulateLongHistory(gap: Bool) {
+        watch.clear()
+        let end = now, midnight = Calendar.current.startOfDay(for: Date())
+        for i in 0..<240 {
+            if gap && (217..<239).contains(i) { continue }
+            let offset = TimeInterval((i - 239) * 180)
+            let remaining = 99 - (i % 120) * 2 / 3
+            let levels = Levels([UInt8(remaining - 5), UInt8(remaining), UInt8(96 - i / 6)])!
+            if i == 120 { watch.miss(at: end + offset - 60) }
+            watch.receive(levels, at: end + offset, date: midnight.addingTimeInterval(900 + offset))
+        }
+        onNoiseChange()
+    }
     #endif
     var onNoiseChange: () -> Void = {}
     var trace: (String) -> Void = { _ in }
@@ -79,8 +92,10 @@ final class BatterySession {
     var reading: Bool { cycle != nil }
     var levels: Levels? { provisional.display(whileKeeping: watch.levels(at: now)) }
 
-    init(idleDelay: TimeInterval = 1.5) {
+    init(idleDelay: TimeInterval = 1.5,
+         systemRead: @escaping (String, BudsModel) async -> Levels? = SystemBattery.read) {
         self.idleDelay = idleDelay
+        self.systemRead = systemRead
         let defaults = UserDefaults.standard
         watch.showPercentage = defaults.bool(forKey: "showBatteryPercentage")
         watch.threshold = AlertThreshold(rawValue: defaults.integer(forKey: "batteryAlert")) ?? .off
@@ -98,29 +113,21 @@ final class BatterySession {
         if !wasEnabled && watch.enabled && watch.levels(at: now)?.earPercent == nil { refresh() }
     }
 
-    func bind(_ target: Headset?, device newDevice: IOBluetoothDevice?) {
-        guard let target, let newDevice, let address = target.address,
-              address == newDevice.addressString else {
-            stop()
-            return
-        }
-        // A new IOBluetoothDevice wrapper for the same paired address does
-        // not invalidate a working RFCOMM channel.
-        if headset == target, device === newDevice || query?.isReady == true {
-            device = newDevice
+    // A session belongs to the paired headset, not to a particular macOS
+    // device wrapper. Re-enumerating the same device must not reset history,
+    // query pacing or pending readback, even after the channel went idle.
+    func bind(_ target: Headset, makeChannel: () -> MiWearTransport) {
+        guard target.address != nil else { stop(); return }
+        if headset == target {
             if paused {
                 paused = false
                 refresh()
             }
             return
         }
-        stop(keepWarning: headset == target)
+        stop()
         headset = target
-        device = newDevice
-        if target.model == .redmi8Pro {
-            let link = MiWearChannel(device: newDevice, address: address)
-            attach(MiWearClient(link))
-        }
+        if target.model == .redmi8Pro { attach(MiWearClient(makeChannel())) }
         refresh()
     }
 
@@ -162,8 +169,8 @@ final class BatterySession {
         }
     }
 
-    // Keep the link for the entire panel interaction and any pending readback.
-    // Once hidden, allow the phone to regain control without dropping audio.
+    // Keep the link while the dashboard or a pending readback needs it.
+    // Settings and history leave it free for the phone between queries.
     private func scheduleRelease() {
         releaseTimer?.invalidate()
         releaseTimer = nil
@@ -178,13 +185,12 @@ final class BatterySession {
         scheduleRelease()
     }
 
-    func stop(keepWarning: Bool = false) {
+    func stop() {
         paused = false
-        cancelWork(keepWarning: keepWarning)
+        cancelWork(keepWarning: false)
         query?.stop()
         query = nil
-        device = nil
-        if !keepWarning { headset = nil }
+        headset = nil
         strengths.removeAll()
     }
 
@@ -267,7 +273,8 @@ final class BatterySession {
             self.onNoiseChange()
             // The first reading can be from the moment the case opens. Check
             // charging flags again on the same link once the user opens controls.
-            if query.isReady, self.levels?.left?.charging == true || self.levels?.right?.charging == true {
+            if self.controlsVisible, query.isReady, let levels = self.levels,
+               levels.left?.charging == true || levels.right?.charging == true {
                 self.refresh(.foreground)
             }
         }
@@ -276,7 +283,7 @@ final class BatterySession {
     }
 
     func refresh(_ request: BatteryReadPacing.Request = .foreground) {
-        guard !paused, cycle == nil, let device, let headset, let address = headset.address,
+        guard !paused, cycle == nil, let headset, let address = headset.address,
               request != .background || watch.enabled,
               let delay = pacing.begin(request, direct: headset.model == .redmi8Pro, at: now) else { return }
         next?.invalidate()
@@ -285,7 +292,7 @@ final class BatterySession {
             await preceding?.value
             try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled else { return }
-            let result = await self.fetch(device, model: headset.model, address: address, request: request)
+            let result = await self.fetch(model: headset.model, address: address, request: request)
             guard !Task.isCancelled else { return }
             self.cycle = nil
             self.fallback = nil
@@ -304,14 +311,14 @@ final class BatterySession {
         onChange(nil)
     }
 
-    private func fetch(_ device: IOBluetoothDevice, model: BudsModel, address: String,
+    private func fetch(model: BudsModel, address: String,
                        request: BatteryReadPacing.Request) async -> Levels? {
         let direct = model == .redmi8Pro
         let system = Task<Levels?, Never> { [weak self] in
             if direct { try? await Task.sleep(for: .milliseconds(850)) }
             guard let self, !Task.isCancelled,
                   self.pacing.startSystemRead(request, at: self.now) else { return nil }
-            let result = await SystemBattery.read(address, model: model)
+            let result = await self.systemRead(address, model)
             guard !Task.isCancelled else { return nil }
             if direct, let result {
                 // Show the aggregate while waiting for the individual readings.
@@ -324,7 +331,7 @@ final class BatterySession {
         fallback = system
         guard direct else { return await system.value }
         let started = now
-        let first = await query?.readBattery()
+        let first = await query?.readBattery(retryOpen: request == .retry)
         guard !Task.isCancelled else { return nil }
         if let first {
             provisional.direct = first
@@ -356,7 +363,7 @@ final class BatterySession {
     private func schedule() {
         next?.invalidate()
         expiry?.invalidate()
-        guard device != nil else { return }
+        guard headset?.address != nil else { return }
         if let deadline = watch.expiry, deadline > now {
             expiry = once(after: deadline - now) { [weak self] in self?.onChange(nil) }
         }

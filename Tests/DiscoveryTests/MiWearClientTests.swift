@@ -11,6 +11,7 @@ private final class SimulatedChannel: MiWearTransport {
     var openRequests = [Bool]()
     var opens: Int { openRequests.count }
     var closes = 0
+    var onClose: (() -> Void)?
     var writes: [[UInt8]] = []
     var answer: (([UInt8]) -> [UInt8]?)?
 
@@ -33,6 +34,7 @@ private final class SimulatedChannel: MiWearTransport {
     func close() {
         closes += 1
         isOpen = false
+        onClose?()
     }
 }
 
@@ -511,5 +513,92 @@ extension MiWearClientTests {
         XCTAssertEqual(updated.0, .transparency)
         XCTAssertEqual(link.openRequests, [false, false])
         client.stop()
+    }
+}
+
+extension MiWearClientTests {
+    @MainActor func testMissingDeviceAtOpenFailsWithoutSending() async {
+        let link = MiWearChannel(address: "02-01-02-03-04-05") { nil }
+        let client = MiWearClient(link)
+        do {
+            _ = try await client.noise(.off)
+            XCTFail("设备消失后不应发送模式指令")
+        } catch {
+            XCTAssertEqual(error as? MiWearFailure, .disconnected)
+        }
+        XCTAssertFalse(client.isReady)
+        client.stop()
+    }
+
+    @MainActor func testSystemSessionSurvivesReenumerationAndResetsOnChange() async throws {
+        let model = try XCTUnwrap(BudsModel.identify("REDMI Buds 6 Lite"))
+        let first = Headset(model, address: "02-01-02-03-04-05")
+        let second = Headset(model, address: "02-01-02-03-04-06")
+        let levels = Levels([72, 75, 81])!
+        let session = BatterySession { address, target in
+            XCTAssertEqual(address, first.address)
+            XCTAssertEqual(target, model)
+            return levels
+        }
+        defer { session.stop() }
+        func bind(_ item: Headset) {
+            session.bind(item) {
+                XCTFail("系统电量查询不应创建 MIWEAR 通道")
+                return SimulatedChannel()
+            }
+        }
+        let finished = expectation(description: "等待系统电量查询完成")
+        session.onChange = { [weak session] _ in
+            if session?.reading == false { finished.fulfill() }
+        }
+        bind(first)
+        for _ in 0..<20 { bind(first) }
+        await fulfillment(of: [finished], timeout: 3)
+        let samples = session.watch.history.samples
+        XCTAssertEqual(samples.map(\.levels), [levels])
+        for _ in 0..<20 { bind(first) }
+        XCTAssertFalse(session.reading)
+        XCTAssertEqual(session.watch.history.samples, samples)
+        bind(second)
+        XCTAssertTrue(session.reading)
+        XCTAssertTrue(session.watch.history.samples.isEmpty)
+        XCTAssertNil(session.levels)
+        bind(Headset(model))
+        XCTAssertFalse(session.reading)
+    }
+
+    @MainActor func testIdleRebindKeepsHistoryAndResumeStartsFresh() async {
+        let target = Headset(.redmi8Pro, address: "02-01-02-03-04-05")
+        let link = SimulatedChannel()
+        link.answer = { response($0, payload: [4, 7, 85, 60, 50]) }
+        let session = BatterySession(idleDelay: 0.1) { _, _ in
+            XCTFail("直读成功时不应运行系统查询")
+            return nil
+        }
+        defer { session.stop() }
+        let released = expectation(description: "等待后台读取后释放通道")
+        link.onClose = { released.fulfill() }
+        var created = 0
+        func bind() {
+            session.bind(target) {
+                created += 1
+                return link
+            }
+        }
+        bind()
+        bind()
+        await fulfillment(of: [released], timeout: 3)
+        link.onClose = nil
+        XCTAssertEqual(link.closes, 1)
+        XCTAssertEqual(link.writes.map { $0[4] }, [2])
+        bind()
+        XCTAssertFalse(session.reading)
+        XCTAssertEqual(session.watch.history.samples.count, 1)
+        XCTAssertEqual(session.levels?.earPercent, 60)
+        session.pause()
+        XCTAssertTrue(session.watch.history.samples.isEmpty)
+        bind()
+        XCTAssertTrue(session.reading)
+        XCTAssertEqual(created, 1)
     }
 }

@@ -132,27 +132,44 @@ struct PanelProduct: View {
     }
 }
 
+struct ReadingStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var hover = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(.primary.opacity(hover ? 0.055 : 0), in: RoundedRectangle(cornerRadius: 11))
+            .onHover { hover = $0 }
+            .scaleEffect(configuration.isPressed && !reduced ? 0.96 : 1)
+            .animation(reduced ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(reduced ? nil : .easeOut(duration: 0.12), value: hover)
+    }
+}
+
 struct BatteryStrip: View {
     let levels: Levels
+    var openHistory: ((BatteryHistory.Part) -> Void)?
+    @State private var appeared = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
         HStack(spacing: 0) {
-            if let combined = levels.combined {
-                gauge("耳机", "headphones", combined)
-                if let box = levels.caseLevel {
+            if levels.combined != nil {
+                gauge(.combined, "headphones")
+                if levels.caseLevel != nil {
                     separator
-                    gauge("充电盒", "airpods.chargingcase", box)
+                    gauge(.box, "airpods.chargingcase")
                 }
             } else {
-                gauge("左耳", "airpodpro.left", levels.left)
+                gauge(.left, "airpodpro.left")
                 separator
-                gauge("右耳", "airpodpro.right", levels.right)
+                gauge(.right, "airpodpro.right")
                 separator
-                gauge("充电盒", "airpods.chargingcase", levels.caseLevel)
+                gauge(.box, "airpods.chargingcase")
             }
         }.frame(height: 52)
+        .onAppear { appeared = true }
     }
 
     private var separator: some View {
@@ -167,17 +184,21 @@ struct BatteryStrip: View {
         return scheme == .dark ? .panelMint : Color(red: 0.015, green: 0.57, blue: 0.62)
     }
 
-    private func gauge(_ title: String, _ symbol: String, _ cell: Cell?) -> some View {
+    @ViewBuilder private func gauge(_ part: BatteryHistory.Part, _ symbol: String) -> some View {
+        let title = part.rawValue
+        let cell = part.cell(in: levels)
         let value = cell.map { "\($0.percent)%" } ?? "—"
         let charging = cell?.charging == true
         let description = title + (cell == nil ? "暂无电量数据" : "电量 " + value + (charging ? "，正在充电" : ""))
-        return HStack(spacing: 8) {
+        let fill = CGFloat(cell?.percent ?? 0) / 100
+        let content = HStack(spacing: 8) {
             ZStack {
                 Circle().stroke(.primary.opacity(0.10), lineWidth: 3)
-                Circle().trim(from: 0, to: CGFloat(cell?.percent ?? 0) / 100)
+                Circle().trim(from: 0, to: appeared || reduced ? fill : 0)
                     .stroke(tint(cell), style: StrokeStyle(lineWidth: 3, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .animation(reduced ? nil : .easeInOut(duration: 0.28), value: cell)
+                    .animation(reduced ? nil : .easeOut(duration: 0.36), value: appeared)
                 Image(systemName: charging ? "bolt.fill" : symbol)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(charging ? tint(cell) : Color.primary.opacity(cell == nil ? 0.35 : 0.78))
@@ -191,7 +212,16 @@ struct BatteryStrip: View {
                     .animation(reduced ? nil : .easeOut(duration: 0.22), value: value)
             }.frame(width: 49, alignment: .leading)
         }.frame(maxWidth: .infinity)
-            .accessibilityElement(children: .ignore).accessibilityLabel(description).help(description)
+            .accessibilityElement(children: .ignore).accessibilityLabel(description)
+        if let openHistory {
+            Button { openHistory(part) } label: {
+                content.frame(height: 48).contentShape(Rectangle())
+            }
+            .buttonStyle(ReadingStyle())
+            .help("查看" + title + "电量记录").accessibilityHint("查看电量记录")
+        } else {
+            content.help(description)
+        }
     }
 }
 
@@ -370,10 +400,8 @@ struct PromptMenu: View {
                 Divider()
             }
             Section("暂停开盖和连接提示") {
-                ForEach([30, 60, 120], id: \.self) { minutes in
-                    Button(minutes < 60 ? "30 分钟" : "\(minutes / 60) 小时") {
-                        change(Date(timeIntervalSinceNow: Double(minutes * 60)))
-                    }
+                ForEach(PromptPause.allCases, id: \.self) { duration in
+                    Button(duration.label) { change(duration.deadline()) }
                 }
             }
             Divider()
