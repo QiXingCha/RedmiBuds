@@ -54,11 +54,13 @@ import BudsCore
 @MainActor
 func checkMotion() {
     let popup = Popup()
+    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     var submissions = [Double]()
     popup.onTiming = { submissions.append($0) }
     var samples = [(CGFloat, Float, NSPoint, Bool)]()
+    popup.model.product = .redmi8Pro
     let start = CACurrentMediaTime()
-    popup.present(.preview)
+    popup.present(.connected)
     while CACurrentMediaTime() - start < 0.32 {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
         samples.append(popup.motionSample)
@@ -68,15 +70,27 @@ func checkMotion() {
     print("入场位移变化次数", changes, "末帧偏移", travel.last ?? 0)
     precondition(samples.allSatisfy { $0.2 == samples[0].2 && $0.3 })
     precondition(samples.last?.1 == 1 && travel.last == 0)
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-        precondition(changes > 2)
-    }
-    // Interrupt the exit, then check that the stale completion can't close it.
+    if !reduced { precondition(changes > 2) }
+    // Interrupt the exit. A live card keeps its Metal timeline and starts
+    // from the presentation layer, even when opacity is still above 50%.
+    let began = popup.model.movement.began
     popup.hide()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
-    popup.present(.preview)
+    let interrupted = popup.motionSample
+    precondition(interrupted.3 && interrupted.2 == samples[0].2)
+    popup.present(.connected)
+    if reduced {
+        precondition(popup.motionStart == nil && began == nil && interrupted.0 == 0)
+    } else {
+        guard let resume = popup.motionStart, abs(interrupted.0) > 0.05,
+              abs(resume - interrupted.0) < 1.5, began != nil && popup.model.movement.began == began else {
+            print("打断退场后未能从当前帧继续")
+            exit(6)
+        }
+        print("中断和重开时的位移（点）", interrupted.0, resume)
+    }
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.32))
-    precondition(popup.motionSample.3 && popup.motionSample.1 == 1)
+    precondition(popup.motionSample.3 && popup.motionSample.1 == 1 && popup.motionSample.0 == 0)
     let low = Levels([18, 42, 65])!.warning(at: .twenty)!
     popup.present(.low(low, demo: true))
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
@@ -110,6 +124,17 @@ func checkMotion() {
     popup.hide()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.25))
     precondition(popup.cardWindow == nil)
+    // Check the fallback on every machine without changing system settings.
+    let still = Popup(reduceMotion: { true })
+    still.present(.preview)
+    precondition(still.motionStart == nil && still.model.movement.began == nil)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+    precondition(still.motionSample.0 == 0 && still.motionSample.1 == 1 && still.model.renderer == nil)
+    still.hide()
+    precondition(still.motionStart == nil)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+    precondition(still.cardWindow == nil)
+    print("减弱动态效果时仅淡入淡出，无位移或 Metal 动画")
     print("电量延迟返回和读取中关闭均已通过检查")
     print("首次和再次提交耗时（毫秒）", submissions)
 }
