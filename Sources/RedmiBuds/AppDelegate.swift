@@ -11,10 +11,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private let radio = Discovery()
     private let classic = Connection()
     private let battery = BatterySession()
-    private let audio = HeadphoneAudio()
+    private let audio = HeadphoneAudio(preferences: .standard)
     private let prompts = ConnectionPrompts()
     private var presence = Presence()
     private var status: NSStatusItem!
+    private struct MenuState: Equatable {
+        let name: String
+        let connected: Bool
+        let levels: Levels?
+        let percent: Int?
+    }
+    private var lastMenuState: MenuState?
     @Published private var state: CBManagerState = .unknown
     private var selected: Headset?
     private let broadcastLifetime: TimeInterval = 15
@@ -191,14 +198,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private func setIcon() {
         guard let button = status.button else { return }
         let connected = presence.connected
-        let percent = connected && battery.watch.showPercentage ? battery.levels?.earPercent : nil
+        let levels = connected ? battery.levels : nil
+        let percent = battery.watch.showPercentage ? levels?.earPercent : nil
+        let menu = MenuState(name: productName, connected: connected, levels: levels, percent: percent)
+        guard menu != lastMenuState else { return }
+        lastMenuState = menu
         status.length = percent == nil ? NSStatusItem.squareLength : NSStatusItem.variableLength
         button.image = connected ? MenuSymbol.online : MenuSymbol.offline
         button.imagePosition = percent == nil ? .imageOnly : .imageLeading
         button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         button.title = percent.map { " \($0)%" } ?? ""
         var label = productName + (connected ? " · 已连接" : " · 未连接")
-        if connected, let levels = battery.levels { label += "\n" + levels.summary }
+        if let levels { label += "\n" + levels.summary }
         button.toolTip = label
         button.setAccessibilityLabel(label)
     }
@@ -897,7 +908,8 @@ extension AppDelegate {
         } else if name == "unavailable" {
             audio.simulate(OutputState())
         } else {
-            audio.simulate(OutputState(device: device, currentID: device.id, volume: 0.42, muted: name == "off"))
+            audio.simulate(OutputState(device: device, currentID: device.id, volume: 0.42, muted: name == "off"),
+                           favorite: name == "off" ? 1 : (name == "low" ? 0.35 : nil))
         }
     }
 
@@ -932,6 +944,15 @@ extension AppDelegate {
         }
     }
 
+    private func sendKey(_ key: String, _ code: UInt16, to window: NSWindow,
+                         modifiers: NSEvent.ModifierFlags = .command) -> Bool {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                    timestamp: uptime, windowNumber: window.windowNumber,
+                                    context: nil, characters: key, charactersIgnoringModifiers: key,
+                                    isARepeat: false, keyCode: code)!
+        return window.performKeyEquivalent(with: event)
+    }
+
     /// A real popover takes keyboard focus differently from the offscreen renderer.
     func checkPanelFocus() {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -946,11 +967,7 @@ extension AppDelegate {
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
             precondition(panel.isShown && window.firstResponder === window && page == .dashboard)
             func shortcut(_ key: String, _ code: UInt16) -> Bool {
-                let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
-                                            timestamp: uptime, windowNumber: window.windowNumber,
-                                            context: nil, characters: key, charactersIgnoringModifiers: key,
-                                            isARepeat: false, keyCode: code)!
-                let handled = window.performKeyEquivalent(with: event)
+                let handled = sendKey(key, code, to: window)
                 RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
                 return handled
             }
@@ -978,7 +995,9 @@ extension AppDelegate {
             }
             if example == "connected" {
                 guard shortcut("r", 15) else { print("刷新快捷键未生效"); exit(6) }
+                battery.simulateHistory()
                 guard shortcut("y", 16), page == .history,
+                      shortcut("d", 2), shortcut("d", 2),
                       let view = panel.contentViewController?.view,
                       view.bounds.height >= view.fittingSize.height - 1,
                       shortcut("r", 15), shortcut("[", 33), page == .dashboard else {
@@ -1030,6 +1049,12 @@ extension AppDelegate {
                     withAnimation(Page.animation) {
                         page = i == 139 ? .historyPreview : (i == 198 ? .dashboard : .settings)
                     }
+                }
+                if let window = view.window {
+                    if (150..<160).contains(i) {
+                        _ = sendKey("\u{F702}", 123, to: window, modifiers: [.function, .numericPad])
+                    }
+                    if i == 162 { _ = sendKey("d", 2, to: window) }
                 }
                 let next = Date(timeIntervalSinceNow: 1.0 / 25)
                 try autoreleasepool {

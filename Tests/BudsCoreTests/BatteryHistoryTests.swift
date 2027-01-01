@@ -78,3 +78,40 @@ final class BatteryHistoryTests: XCTestCase {
         XCTAssertEqual(watch.history.parts, [.left, .right])
     }
 }
+
+extension BatteryHistoryTests {
+    func testChangeUsesOnlyMatchingEndpointsEvenAcrossAGap() {
+        var watch = BatteryWatch()
+        watch.receive(normal, at: 0)
+        watch.miss(at: 60)
+        watch.receive(charging, at: 120)
+        let first = watch.history.samples[0], last = watch.history.samples[1]
+        XCTAssertFalse(last.joinsPrevious)
+        XCTAssertEqual(last.change(for: .left, relativeTo: first), -86)
+        XCTAssertEqual(last.change(for: .right, relativeTo: first), 8)
+        XCTAssertEqual(first.change(for: .right, relativeTo: last), -8)
+        XCTAssertEqual(first.change(for: .box, relativeTo: first), 0)
+        XCTAssertNil(last.change(for: .box, relativeTo: first))
+        XCTAssertNil(first.change(for: .box, relativeTo: last))
+        XCTAssertNil(last.change(for: .combined, relativeTo: first))
+    }
+
+    func testPinnedReadingSurvivesIndexShiftsButNeverSnapsToAnotherTime() {
+        var watch = BatteryWatch()
+        XCTAssertNil(watch.history.index(at: 0))
+        for i in 0..<240 { watch.receive(normal, at: Double(i * 2)) }
+        XCTAssertEqual(watch.history.index(at: 2), 1)
+        watch.receive(charging, at: 480)
+        XCTAssertNil(watch.history.index(at: 0))
+        XCTAssertNil(watch.history.index(at: 3))
+        XCTAssertNil(watch.history.index(at: .nan))
+        XCTAssertNil(watch.history.index(at: 481))
+        for (i, sample) in watch.history.samples.enumerated() {
+            XCTAssertEqual(watch.history.index(at: sample.time), i)
+        }
+        watch.receive(normal, at: 1)
+        XCTAssertNil(watch.history.index(at: 2))
+        watch.receive(charging, at: 1)
+        XCTAssertEqual(watch.history.parts, [.left, .right])
+    }
+}

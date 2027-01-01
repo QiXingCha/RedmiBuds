@@ -51,16 +51,32 @@ struct BatteryHistoryView: View {
     var demo = false
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var revealed = false
+    @State private var referenceTime: TimeInterval?
     @State private var selectedTime: TimeInterval?
     @State private var hoverTime: TimeInterval?
 
     private var samples: [BatteryHistory.Sample] { history.samples }
-    private var index: Int {
-        if let time = hoverTime ?? selectedTime, let i = samples.firstIndex(where: { $0.time == time }) { return i }
-        return max(0, samples.count - 1)
+    // AppKit may retain a shortcut action across multiple key presses.
+    // Resolve the live cursor when the action runs, even between renders.
+    private var cursorIndex: Int {
+        (hoverTime ?? selectedTime).flatMap(history.index(at:)) ?? samples.count - 1
     }
 
+    private func toggleReference() {
+        if referenceTime.flatMap(history.index(at:)) != nil {
+            referenceTime = nil
+        } else if samples.indices.contains(cursorIndex) {
+            referenceTime = samples[cursorIndex].time
+            select(samples.count - 1)
+        }
+    }
+
+    private var tint: Color { scheme == .dark ? .panelMint : .panelAccent }
+
     private var status: String {
+        if demo { return referenceTime == nil ? "点击选中读数，再设为基准" : "移动指针，查看与基准的差值" }
         if reading { return "正在读取电量…" }
         if failed { return "上次读取失败，可按 ⌘R 重试" }
         return (automatic ? "自动更新中" : "按 ⌘R 更新") + "，断开后清空记录"
@@ -68,30 +84,60 @@ struct BatteryHistoryView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            VStack(spacing: 14) {
-                HStack {
-                    Text(demo ? "示例数据" : "本次连接").fontWeight(.semibold)
-                    Spacer()
-                    Text("\(samples.count) 次读数").font(.callout).foregroundStyle(Color.panelSecondary)
-                }
-                if samples.isEmpty {
-                    placeholder
-                } else {
-                    let parts = history.parts
+            VStack(spacing: 12) {
+                if samples.count > 1 {
+                    let index = cursorIndex
+                    let pinned = referenceTime.flatMap(history.index(at:))
+                    let reference = samples[pinned ?? 0]
                     let selected = samples[index]
-                    legend(parts, sample: selected)
-                    if samples.count > 1 {
-                        plot(parts, sample: selected)
-                        scrubber
+                    comparison(reference, selected: selected, pinned: pinned != nil)
+                    legend(selected, reference: reference)
+                    plot(selected, reference: reference)
+                    scrubber(index)
+                } else {
+                    HStack {
+                        Text(demo ? "示例数据" : "本次连接").fontWeight(.semibold)
+                        Spacer()
+                        Text("\(samples.count) 次读数").font(.callout).foregroundStyle(Color.panelSecondary)
+                    }
+                    if let sample = samples.first {
+                        legend(sample, reference: nil)
+                        placeholder
+                        Text(clock(sample.date, seconds: true)).monospacedDigit()
                     } else {
                         placeholder
-                        Text(clock(selected.date, seconds: true)).monospacedDigit()
                     }
                 }
             }
             .padding(16).frame(maxWidth: .infinity).panelGroup()
-            Text(demo ? "悬停查看电量，点击选中读数" : status)
-                .font(.callout).foregroundStyle(Color.panelSecondary)
+            HStack(spacing: 5) {
+                if samples.count > 1 { Text("\(samples.count) 次读数 ·") }
+                Text(status)
+            }.font(.callout).foregroundStyle(Color.panelSecondary)
+        }
+    }
+
+    private func comparison(_ reference: BatteryHistory.Sample, selected: BatteryHistory.Sample,
+                            pinned: Bool) -> some View {
+        let time = clock(reference.date, seconds: true)
+        let seconds = Int(abs(selected.time - reference.time))
+        let interval = seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分钟"
+        return HStack(spacing: 5) {
+            Text("基准").foregroundStyle(Color.panelSecondary).fixedSize()
+            Text(time).fontWeight(.semibold).monospacedDigit().fixedSize()
+            Text("· 相隔 " + interval).font(.callout).monospacedDigit()
+                .foregroundStyle(Color.panelSecondary).lineLimit(1).minimumScaleFactor(0.85)
+            Spacer(minLength: 0)
+            Button(action: toggleReference) {
+                HStack(spacing: 4) {
+                    Image(systemName: pinned ? "pin.slash" : "pin")
+                    Text(pinned ? "恢复首条" : "设为基准")
+                }.font(.callout.weight(.medium)).foregroundStyle(tint)
+                    .padding(.horizontal, 8).frame(height: 23)
+                    .background(tint.opacity(0.09), in: Capsule()).contentShape(Capsule())
+            }
+            .buttonStyle(.plain).fixedSize().keyboardShortcut("d", modifiers: .command)
+            .help(pinned ? "重新与首条读数比较" : "将选中的读数设为基准，并与最新读数比较")
         }
     }
 
@@ -107,14 +153,24 @@ struct BatteryHistoryView: View {
         }.frame(height: samples.isEmpty ? 268 : 176)
     }
 
-    private func legend(_ parts: [Part], sample: BatteryHistory.Sample) -> some View {
+    private func difference(_ change: Int?) -> (label: String, detail: String) {
+        guard let change else { return ("—", "缺少可对比的读数") }
+        if change == 0 { return ("持平", "电量持平") }
+        let amount = String(abs(change))
+        return ((change > 0 ? "+" : "−") + amount + " 点",
+                (change > 0 ? "增加" : "减少") + amount + " 个百分点")
+    }
+
+    private func legend(_ sample: BatteryHistory.Sample, reference: BatteryHistory.Sample?) -> some View {
         HStack(spacing: 0) {
-            ForEach(parts, id: \.self) { part in
+            ForEach(history.parts, id: \.self) { part in
                 let cell = part.cell(in: sample.levels)
                 let value = cell.map { "\($0.percent)%" } ?? "—"
                 let charging = cell?.charging == true
-                VStack(spacing: 4) {
-                    HStack(spacing: 5) {
+                let change = reference.flatMap { sample.change(for: part, relativeTo: $0) }
+                let (delta, detail) = difference(change)
+                VStack(spacing: 3) {
+                    HStack(spacing: 3) {
                         Image(systemName: part.symbol).font(.system(size: 8))
                             .foregroundStyle(part.color(scheme == .dark))
                         Text(part.rawValue).font(.system(size: 12, weight: .medium))
@@ -122,15 +178,21 @@ struct BatteryHistoryView: View {
                     }
                     Text(value).font(.system(size: 22, weight: .semibold, design: .rounded))
                         .monospacedDigit().foregroundStyle(cell == nil ? Color.secondary : .primary)
+                    if reference != nil {
+                        Text(delta).font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .monospacedDigit().foregroundStyle(Color.panelSecondary)
+                    }
                 }
                 .frame(maxWidth: .infinity)
+                .help(reference == nil ? part.rawValue : detail)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(part.rawValue + (cell == nil ? "暂无读数" : value) + (charging ? "，正在充电" : ""))
+                .accessibilityLabel(part.rawValue + (cell == nil ? "暂无读数" : value) + (charging ? "，正在充电" : "")
+                                    + (reference == nil ? "" : "，" + detail))
             }
         }
     }
 
-    private func plot(_ parts: [Part], sample: BatteryHistory.Sample) -> some View {
+    private func plot(_ sample: BatteryHistory.Sample, reference: BatteryHistory.Sample) -> some View {
         VStack(spacing: 7) {
             HStack(spacing: 9) {
                 VStack(alignment: .trailing, spacing: 0) {
@@ -143,10 +205,21 @@ struct BatteryHistoryView: View {
                 GeometryReader { geometry in
                     let size = geometry.size
                     let x = history.position(of: sample) * size.width
+                    let start = history.position(of: reference) * size.width
                     ZStack(alignment: .topLeading) {
-                        BatteryTraces(history: history, parts: parts).equatable()
+                        Rectangle().fill(tint.opacity(0.065))
+                            .frame(width: abs(x - start)).offset(x: min(x, start))
+                            .animation(reduced ? nil : .easeOut(duration: 0.2), value: reference.time)
+                        BatteryTraces(history: history).equatable()
+                        Path { path in
+                            path.move(to: CGPoint(x: 0, y: 0))
+                            path.addLine(to: CGPoint(x: 0, y: size.height))
+                        }
+                        .stroke(tint.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                        .offset(x: start)
+                        .animation(reduced ? nil : .easeOut(duration: 0.2), value: reference.time)
                         Rectangle().fill(.primary.opacity(0.30)).frame(width: 1).offset(x: x - 0.5)
-                        ForEach(parts, id: \.self) { part in
+                        ForEach(history.parts, id: \.self) { part in
                             if let cell = part.cell(in: sample.levels) {
                                 Image(systemName: part.symbol).font(.system(size: 9))
                                     .foregroundStyle(part.color(scheme == .dark))
@@ -154,6 +227,12 @@ struct BatteryHistoryView: View {
                             }
                         }
                     }
+                    // Reveal the plot, interval and cursor as one layer.
+                    .mask {
+                        Rectangle().padding(-6).scaleEffect(x: reduced || revealed ? 1 : 0, anchor: .leading)
+                    }
+                    .animation(reduced ? nil : .easeOut(duration: 0.34), value: revealed)
+                    .onAppear { revealed = true }
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         switch phase {
@@ -168,7 +247,7 @@ struct BatteryHistoryView: View {
                     }
                 }.padding(.vertical, 7)
             }
-            .frame(height: 150)
+            .frame(height: 132)
             HStack {
                 if let first = samples.first, let last = samples.last {
                     Text(clock(first.date, seconds: history.duration < 60))
@@ -193,9 +272,9 @@ struct BatteryHistoryView: View {
         selectedTime = i == samples.count - 1 ? nil : samples[i].time
     }
 
-    private var scrubber: some View {
+    private func scrubber(_ index: Int) -> some View {
         HStack {
-            PanelIcon(label: "上一条读数", symbol: "chevron.left") { select(index - 1) }
+            PanelIcon(label: "上一条读数", symbol: "chevron.left") { select(cursorIndex - 1) }
                 .keyboardShortcut(.leftArrow, modifiers: []).disabled(index == 0)
             Spacer()
             let latest = index == samples.count - 1
@@ -207,7 +286,7 @@ struct BatteryHistoryView: View {
                 }.monospacedDigit().contentShape(Rectangle())
             }.buttonStyle(.plain)
             Spacer()
-            PanelIcon(label: "下一条读数", symbol: "chevron.right") { select(index + 1) }
+            PanelIcon(label: "下一条读数", symbol: "chevron.right") { select(cursorIndex + 1) }
                 .keyboardShortcut(.rightArrow, modifiers: []).disabled(latest)
         }
     }
@@ -217,10 +296,7 @@ struct BatteryHistoryView: View {
 /// selected marks move independently without rebuilding any paths.
 private struct BatteryTraces: View, Equatable {
     let history: BatteryHistory
-    let parts: [Part]
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var revealed = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.history.samples == rhs.history.samples
@@ -238,7 +314,7 @@ private struct BatteryTraces: View, Equatable {
                 context.stroke(rule, with: .color(.primary.opacity(0.13)),
                                style: StrokeStyle(lineWidth: 1, dash: i.isMultiple(of: 2) ? [] : [3, 4]))
             }
-            for part in parts {
+            for part in history.parts {
                 var line = Path(), dots = Path()
                 var previous = false
                 for sample in history.samples {
@@ -256,9 +332,6 @@ private struct BatteryTraces: View, Equatable {
                 context.fill(dots, with: ink)
             }
         }
-        .mask { Rectangle().scaleEffect(x: revealed || reduced ? 1 : 0, anchor: .leading) }
         .padding(-3) // Keep the 0% and 100% strokes inside the drawing surface.
-        .animation(reduced ? nil : .easeOut(duration: 0.34), value: revealed)
-        .onAppear { revealed = true }
     }
 }

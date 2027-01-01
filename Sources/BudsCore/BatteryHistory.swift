@@ -21,10 +21,19 @@ public struct BatteryHistory {
         public let time: TimeInterval
         public let date: Date
         public let joinsPrevious: Bool
+
+        /// Signed percentage points between actual endpoints, including
+        /// charging. Never substitute a combined reading for a missing ear.
+        public func change(for part: Part, relativeTo reference: Sample) -> Int? {
+            guard let before = part.cell(in: reference.levels),
+                  let after = part.cell(in: levels) else { return nil }
+            return after.percent - before.percent
+        }
     }
 
     private static let capacity = 240
     public private(set) var samples: [Sample] = []
+    public private(set) var parts: [Part] = []
 
     mutating func append(_ levels: Levels, at time: TimeInterval, date: Date, afterFailure: Bool) {
         if let last = samples.last {
@@ -36,10 +45,9 @@ public struct BatteryHistory {
         let join = !afterFailure && samples.last.map { time - $0.time <= 360 } == true
         if samples.count == Self.capacity { samples.removeFirst() }
         samples.append(Sample(levels: levels, time: time, date: date, joinsPrevious: join))
-    }
-
-    public var parts: [Part] {
-        Part.allCases.filter { part in samples.contains { part.cell(in: $0.levels) != nil } }
+        // Compute once per reading, not once per cursor movement. Include
+        // replacements and evictions so obsolete legend entries disappear.
+        parts = Part.allCases.filter { part in samples.contains { part.cell(in: $0.levels) != nil } }
     }
 
     public var duration: TimeInterval {
@@ -52,15 +60,27 @@ public struct BatteryHistory {
         return (sample.time - first.time) / duration
     }
 
-    /// Snap the pointer to an actual reading, even with irregular polling.
-    public func nearestIndex(to fraction: Double) -> Int? {
-        guard let first = samples.first, fraction.isFinite else { return nil }
-        let target = first.time + min(1, max(0, fraction)) * duration
+    private func lowerBound(_ target: TimeInterval) -> Int {
         var low = 0, high = samples.count - 1
         while low < high {
             let mid = (low + high) / 2
             if samples[mid].time < target { low = mid + 1 } else { high = mid }
         }
+        return low
+    }
+
+    /// Pins refer to a reading, not its moving index in the bounded log.
+    public func index(at time: TimeInterval) -> Int? {
+        guard !samples.isEmpty else { return nil }
+        let i = lowerBound(time)
+        return samples[i].time == time ? i : nil
+    }
+
+    /// Snap the pointer to an actual reading, even with irregular polling.
+    public func nearestIndex(to fraction: Double) -> Int? {
+        guard let first = samples.first, fraction.isFinite else { return nil }
+        let target = first.time + min(1, max(0, fraction)) * duration
+        let low = lowerBound(target)
         if low > 0, target - samples[low - 1].time < samples[low].time - target { return low - 1 }
         return low
     }

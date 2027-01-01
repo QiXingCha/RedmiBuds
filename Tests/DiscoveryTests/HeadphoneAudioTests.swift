@@ -316,3 +316,61 @@ extension HeadphoneAudioTests {
         audio.stop()
     }
 }
+
+extension HeadphoneAudioTests {
+    @MainActor func testRememberAndForgetVolumeAreLocalAndRestoreIsExplicit() async throws {
+        let suite = "RedmiBudsTests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver, preferences: defaults)
+        audio.show(first, paired: [first])
+        XCTAssertNil(audio.favoriteVolume)
+        audio.rememberVolume(from: audio.state)
+        XCTAssertEqual(audio.favoriteVolume, 0.42)
+        audio.stop()
+
+        driver.muted = true
+        driver.level = 0.1
+        let reopened = HeadphoneAudio(hardware: driver, preferences: defaults)
+        reopened.show(first, paired: [first])
+        XCTAssertEqual(reopened.favoriteVolume, 0.42)
+        XCTAssertTrue(driver.commands.isEmpty)
+        reopened.restoreVolume(from: reopened.state)
+        reopened.restoreVolume(from: reopened.state)
+        XCTAssertEqual(driver.commands, [.volume(0.42)])
+        XCTAssertEqual(reopened.state.muted, true)
+        driver.level = 0
+        driver.changed?(false)
+        reopened.rememberVolume(from: reopened.state)
+        XCTAssertEqual(HeadphoneAudio(hardware: driver, preferences: defaults).favoriteVolume, 0)
+        reopened.forgetVolume()
+        reopened.restoreVolume(from: reopened.state)
+        XCTAssertNil(HeadphoneAudio(hardware: driver, preferences: defaults).favoriteVolume)
+        XCTAssertEqual(driver.commands, [.volume(0.42)])
+        reopened.stop()
+    }
+
+    @MainActor func testFavoriteVolumeRejectsStaleUIAndRechecksTheOutput() async {
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver)
+        audio.show(first, paired: [first])
+        let previous = audio.state
+        driver.level = 0.2
+        driver.changed?(false)
+        audio.rememberVolume(from: previous)
+        XCTAssertNil(audio.favoriteVolume)
+        audio.rememberVolume(from: audio.state)
+        driver.level = 0.5
+        driver.changed?(false)
+        let displayed = audio.state
+        driver.current = 99
+        audio.restoreVolume(from: displayed)
+        XCTAssertFalse(audio.state.isCurrent)
+        audio.rememberVolume(from: displayed)
+        XCTAssertEqual(audio.favoriteVolume, 0.2)
+        audio.stop()
+        audio.restoreVolume(from: displayed)
+        XCTAssertTrue(driver.commands.isEmpty)
+    }
+}
