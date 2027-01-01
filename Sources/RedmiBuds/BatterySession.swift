@@ -42,6 +42,29 @@ final class BatterySession {
         noise = mode
         onNoiseChange()
     }
+
+    func simulateHistory(mixed: Bool = false) {
+        let end = now, date = Date()
+        watch.clear()
+        for i in 0...30 {
+            let offset = TimeInterval((i - 30) * 180)
+            let time = end + offset
+            if mixed && i == 14 { watch.miss(at: time); continue }
+            let sample: Levels?
+            if mixed && (8...12).contains(i) {
+                let report = """
+                {"SPBluetoothDataType":[{"device_connected":[{"REDMI Buds 8 Pro":{
+                  "device_address":"02-01-02-03-04-05","device_batteryLevelMain":"\(94 - i)%"}}]}]}
+                """
+                sample = Levels(systemReport: Data(report.utf8), address: "02-01-02-03-04-05")
+            } else {
+                sample = Levels([UInt8(96 - i * 3 / 2), UInt8(100 - i - i / 8),
+                                 mixed && i > 21 ? 255 : UInt8(128 + 20 + i * 2)])
+            }
+            if let sample { watch.receive(sample, at: time, date: date.addingTimeInterval(offset)) }
+        }
+        onNoiseChange()
+    }
     #endif
     var onNoiseChange: () -> Void = {}
     var trace: (String) -> Void = { _ in }

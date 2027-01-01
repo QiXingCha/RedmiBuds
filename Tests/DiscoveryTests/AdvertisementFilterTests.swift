@@ -145,3 +145,25 @@ final class AdvertisementFilterTests: XCTestCase {
                        .signal(Headset(.redmi8Pro), nil))
     }
 }
+
+extension AdvertisementFilterTests {
+    func testFastPairDoesNotMaskOtherBrandIdentifiers() {
+        filter.configure(active: true, window: nil, learned: nil, selected: a, paired: [a])
+        let bytes = Data([0, 0x40, 1, 2, 3, 4, 0x11, 1, 0x33, 60, 80, 90])
+        var packet: [String: Any] = [
+            CBAdvertisementDataManufacturerDataKey: Data([0xaa, 0xbb, 0xcc]),
+            CBAdvertisementDataServiceDataKey: [fastPair: bytes]
+        ]
+        func send(_ time: Double) -> AdvertisementFilter.Event? {
+            filter.process(packet, id: id, strength: -50, at: time, systemName: nil)
+        }
+        XCTAssertNil(send(0))
+        packet[CBAdvertisementDataServiceUUIDsKey] = [CBUUID(string: "FD2D")]
+        XCTAssertEqual(send(1), .signal(a, PairHint(bytes)))
+        packet[CBAdvertisementDataServiceUUIDsKey] = nil
+        for (i, service) in ["FE95", "AF00"].enumerated() {
+            packet[CBAdvertisementDataServiceDataKey] = [fastPair: bytes, CBUUID(string: service): Data()]
+            XCTAssertEqual(send(Double(i + 2)), .signal(a, PairHint(bytes)))
+        }
+    }
+}

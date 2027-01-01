@@ -79,13 +79,16 @@ final class AdvertisementFilter {
         let maker = ad[manufacturerDataKey] as? Data ?? Data()
         let services = ad[serviceUUIDsKey] as? [CBUUID] ?? []
         guard known || name != nil || !maker.isEmpty || !data.isEmpty || !services.isEmpty else { return nil }
-        let budsService = (!data.isEmpty || !services.isEmpty) &&
-            headsetServices.contains { data[$0] != nil || services.contains($0) }
+        // A sole FE2C entry cannot also carry an FD2D, AF00 or FE95 key.
+        // Keep the independent service UUID list and manufacturer checks.
+        let otherData = data.count > (fastPair == nil ? 0 : 1)
+        let budsService = (otherData || !services.isEmpty) &&
+            headsetServices.contains { (otherData && data[$0] != nil) || services.contains($0) }
         let xiaomi = maker.withUnsafeBytes { bytes in
             bytes.count >= 2 && ((bytes[0] == 0x8f && bytes[1] == 0x03) ||
                                  (bytes[0] == 0x17 && bytes[1] == 0x27))
         }
-        let branded = budsService || xiaomi || (!data.isEmpty && data[miServiceID] != nil)
+        let branded = budsService || xiaomi || (otherData && data[miServiceID] != nil)
         let candidate = budsService || (xiaomi && maker.count >= 12)
         if associationOnly && !candidate { return nil }
         let target: Headset

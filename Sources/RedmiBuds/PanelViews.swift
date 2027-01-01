@@ -171,21 +171,21 @@ struct BatteryStrip: View {
         return HStack(spacing: 8) {
             ZStack {
                 Circle().stroke(.primary.opacity(0.10), lineWidth: 3)
-                if let percent = cell?.percent, percent > 0 {
-                    Circle().trim(from: 0, to: CGFloat(percent) / 100)
-                        .stroke(tint(cell), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(reduced ? nil : .easeOut(duration: 0.28), value: percent)
-                }
+                Circle().trim(from: 0, to: CGFloat(cell?.percent ?? 0) / 100)
+                    .stroke(tint(cell), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(reduced ? nil : .easeInOut(duration: 0.28), value: cell)
                 Image(systemName: charging ? "bolt.fill" : symbol)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(charging ? tint(cell) : Color.primary.opacity(cell == nil ? 0.35 : 0.78))
             }.frame(width: 29, height: 29)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(Color.panelSecondary)
+                Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Color.panelSecondary)
                 Text(value).font(.system(size: 17, weight: .semibold, design: .rounded))
                     .monospacedDigit().lineLimit(1).minimumScaleFactor(0.88)
                     .foregroundStyle(cell == nil ? Color.secondary : .primary)
+                    .contentTransition(.numericText(countsDown: true))
+                    .animation(reduced ? nil : .easeOut(duration: 0.22), value: value)
             }.frame(width: 49, alignment: .leading)
         }.frame(maxWidth: .infinity)
             .accessibilityElement(children: .ignore).accessibilityLabel(description).help(description)
@@ -304,8 +304,47 @@ private struct VolumeSlider: NSViewRepresentable {
 
     func updateNSView(_ slider: Control, context: Context) {
         slider.change = change
-        slider.trackFillColor = NSColor(tint)
-        slider.floatValue = value * 100
-        slider.setAccessibilityValueDescription("\(Int((value * 100).rounded()))%")
+        let color = NSColor(tint)
+        if slider.trackFillColor != color { slider.trackFillColor = color }
+        let level = value * 100
+        if slider.floatValue != level { slider.floatValue = level }
+        let label = "\(Int(level.rounded()))%"
+        if slider.accessibilityValueDescription() != label { slider.setAccessibilityValueDescription(label) }
+    }
+}
+
+struct PromptMenu: View {
+    let deadline: Date?
+    let change: (Date?) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Menu {
+            if deadline != nil {
+                Button("立即恢复提示") { change(nil) }
+                Divider()
+            }
+            Section("暂停开盖和连接提示") {
+                ForEach([30, 60, 120], id: \.self) { minutes in
+                    Button(minutes < 60 ? "30 分钟" : "\(minutes / 60) 小时") {
+                        change(Date(timeIntervalSinceNow: Double(minutes * 60)))
+                    }
+                }
+            }
+            Divider()
+            Text("低电量提醒不受影响")
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: deadline == nil ? "bell" : "bell.slash.fill")
+                if let deadline {
+                    Text("暂停至 " + deadline.formatted(.dateTime.hour().minute())).monospacedDigit()
+                } else {
+                    Text("暂停提示")
+                }
+            }
+        }
+        .tint(deadline == nil ? Color.panelSecondary : (scheme == .dark ? .panelMint : .panelAccent))
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help("暂停开盖和连接提示，保留低电量提醒")
     }
 }

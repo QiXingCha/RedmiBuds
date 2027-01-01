@@ -9,33 +9,48 @@ struct SoundField: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
 
-    private func height(_ i: Int) -> CGFloat {
-        guard appeared || reduced else { return 3 }
-        switch mode {
-        case .transparency: return [7, 16, 31, 49, 64, 37, 19, 30, 42, 25, 16, 10, 6, 3][i]
-        case .cancellation: return [6, 16, 36, 52, 30, 17, 11, 7, 5, 3, 3, 3, 3, 3][i]
-        default: return 3
-        }
+    var body: some View {
+        let active = reduced || appeared
+        let weights = AnimatablePair<CGFloat, CGFloat>(
+            active && mode == .cancellation ? 1 : 0,
+            active && mode == .transparency ? 1 : 0)
+        Waves(animatableData: weights, tint: scheme == .dark ? .panelMint : .panelAccent)
+            .frame(height: 70).padding(.horizontal, 12)
+            .opacity(mode == nil ? 0.21 : 0.76)
+            .animation(reduced ? nil : .linear(duration: 0.42), value: weights)
+            .accessibilityHidden(true).allowsHitTesting(false)
     }
 
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach([true, false], id: \.self) { left in
-                if !left { Spacer() }
-                HStack(spacing: 3.5) {
-                    ForEach(0..<14, id: \.self) { i in
-                        let delay = Double(mode == .cancellation ? 13 - i : i) * 0.015
-                        Capsule()
-                            .fill(scheme == .dark ? Color.panelMint : .panelAccent)
-                            .frame(width: 3, height: height(i))
-                            .frame(height: 70) // keep each bar centred throughout the stagger
-                            .opacity((mode == nil ? 0.21 : 0.70) * (1 - Double(i) / 16))
-                            .animation(reduced ? nil : .spring(response: 0.38, dampingFraction: 0.72)
-                                .delay(delay), value: height(i))
+    /// One interpolated pair drives both sides. Stagger in the drawing,
+    /// avoiding 28 independent layout animations and delayed transactions.
+    private struct Waves: View, Animatable {
+        var animatableData: AnimatablePair<CGFloat, CGFloat>
+        let tint: Color
+        private static let quiet: [CGFloat] = [6, 16, 36, 52, 30, 17, 11, 7, 5, 3, 3, 3, 3, 3]
+        private static let open: [CGFloat] = [7, 16, 31, 49, 64, 37, 19, 30, 42, 25, 16, 10, 6, 3]
+
+        private func weight(_ progress: CGFloat, delay: Int) -> CGFloat {
+            let t = min(1, max(0, (progress - CGFloat(delay) * 0.025) / 0.675))
+            return t * t * (3 - 2 * t)
+        }
+
+        var body: some View {
+            Canvas { context, size in
+                let edge = size.width / 2 - 64
+                for i in Self.open.indices {
+                    let quiet = weight(animatableData.first, delay: 13 - i)
+                    let open = weight(animatableData.second, delay: i)
+                    let height = 3 + (Self.quiet[i] - 3) * quiet + (Self.open[i] - 3) * open
+                    let x = edge - CGFloat(i) * 6.35 - 3
+                    var bars = Path()
+                    for origin in [x, size.width - x - 3] {
+                        let rect = CGRect(x: origin, y: (size.height - height) / 2, width: 3, height: height)
+                        bars.addRoundedRect(in: rect, cornerSize: CGSize(width: 1.5, height: 1.5))
                     }
-                }.scaleEffect(x: left ? -1 : 1, y: 1)
+                    context.fill(bars, with: .color(tint.opacity(1 - Double(i) / 16)))
+                }
             }
-        }.padding(.horizontal, 12).accessibilityHidden(true).allowsHitTesting(false)
+        }
     }
 }
 

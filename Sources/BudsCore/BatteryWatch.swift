@@ -96,6 +96,7 @@ public struct BatteryWatch {
         }
     }
     public var enabled: Bool { showPercentage || threshold != .off }
+    public private(set) var history = BatteryHistory()
     private var last: (levels: Levels, time: TimeInterval)?
     private var lastCompletion: TimeInterval?
     private var failures = 0
@@ -159,6 +160,7 @@ public struct BatteryWatch {
     }
 
     public mutating func clear(keepWarning: Bool = false) {
+        history = BatteryHistory()
         last = nil
         lastCompletion = nil
         failures = 0
@@ -168,7 +170,8 @@ public struct BatteryWatch {
     /// Arm a new alert only after the affected ear actually recovers. A
     /// missing ear, switching data sources or hovering at 20/21% is not a charge.
     @discardableResult
-    public mutating func receive(_ levels: Levels, at now: TimeInterval) -> LowBattery? {
+    public mutating func receive(_ levels: Levels, at now: TimeInterval, date: Date = Date()) -> LowBattery? {
+        history.append(levels, at: now, date: date, afterFailure: lastReadFailed)
         last = (levels, now)
         lastCompletion = now
         failures = 0

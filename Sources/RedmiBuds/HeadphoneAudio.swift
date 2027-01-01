@@ -55,7 +55,7 @@ protocol OutputHardware {
     func headphones() -> [HeadphoneOutput]
     func read(_ device: HeadphoneOutput?) -> OutputState
     func write(_ change: OutputChange, to device: HeadphoneOutput) -> Bool
-    func observe(_ device: HeadphoneOutput?, change: @escaping @MainActor (Bool) -> Void) -> () -> Void
+    @MainActor func observe(_ device: HeadphoneOutput?, change: @escaping @MainActor (Bool) -> Void) -> () -> Void
 }
 
 /// The normal connection watcher stays read-only. Only a visible control
@@ -124,7 +124,7 @@ final class HeadphoneAudio: ObservableObject {
             confirmation = nil
             if switching { switching = false }
         }
-        error = nil
+        if error != nil { error = nil }
         state = next
     }
 
@@ -149,7 +149,10 @@ final class HeadphoneAudio: ObservableObject {
             refresh(discover: true)
             return
         }
-        error = nil
+        if error != nil { error = nil }
+        // The slider and the device may report the same step repeatedly.
+        // Use the just-validated value, never a potentially stale UI value.
+        if case .volume(let volume) = change, current.volume == volume, current == state { return }
         guard hardware.write(change, to: device) else {
             refresh(discover: true)
             error = change == .useHeadphones ? "未能切换输出" : "未能调整声音"

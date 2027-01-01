@@ -3,6 +3,32 @@ import BudsCore
 import CoreAudio
 import Foundation
 
+/// One route change can notify the device list, default output and both
+/// volume properties together. Coalesce only reads, never user commands.
+@MainActor
+final class OutputNotifications {
+    private var pending: Bool?
+    private var deliver: ((Bool) -> Void)?
+
+    init(_ deliver: @escaping (Bool) -> Void) { self.deliver = deliver }
+
+    func receive(discover: Bool) {
+        guard deliver != nil else { return }
+        if let pending {
+            self.pending = pending || discover
+            return
+        }
+        pending = discover
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let pending = self.pending else { return }
+            self.pending = nil
+            self.deliver?(pending)
+        }
+    }
+
+    func cancel() { deliver = nil; pending = nil }
+}
+
 /// Only the default *output* and the matched device's main output controls
 /// are used. No input, alert-device, per-channel or playback changes.
 struct MacAudio: OutputHardware {
@@ -113,12 +139,14 @@ struct MacAudio: OutputHardware {
         }
     }
 
-    func observe(_ device: HeadphoneOutput?, change: @escaping @MainActor (Bool) -> Void) -> () -> Void {
+    @MainActor func observe(_ device: HeadphoneOutput?, change: @escaping @MainActor (Bool) -> Void) -> () -> Void {
+        let updates = OutputNotifications(change)
         var removals: [() -> Void] = []
         func listen(_ id: AudioObjectID, _ property: Key, discover: Bool = false) {
             var key = property
             let listener: AudioObjectPropertyListenerBlock = { _, _ in
-                DispatchQueue.main.async { change(discover) }
+                // Every listener below is explicitly installed on .main.
+                MainActor.assumeIsolated { updates.receive(discover: discover) }
             }
             guard AudioObjectHasProperty(id, &key),
                   AudioObjectAddPropertyListenerBlock(id, &key, .main, listener) == noErr else { return }
@@ -130,6 +158,9 @@ struct MacAudio: OutputHardware {
             listen(device.id, mute)
             for property in volumes { listen(device.id, property) }
         }
-        return { removals.forEach { $0() } }
+        return {
+            updates.cancel()
+            removals.forEach { $0() }
+        }
     }
 }

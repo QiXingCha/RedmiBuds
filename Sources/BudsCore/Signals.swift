@@ -133,17 +133,20 @@ struct AddressIndex {
     func scan(_ field: Data, branded: Bool, hits: inout Hits) {
         guard field.count >= (branded ? 3 : 6) else { return }
         field.withUnsafeBytes { bytes in
-            var key: UInt64 = 0
-            for i in bytes.indices {
-                let byte = bytes[i]
-                key = (key << 8) | UInt64(byte)
-                let flags = endings[Int(byte)]
-                if flags & 1 != 0, i >= 5, let index = full[key & 0xffff_ffff_ffff] {
-                    hits.full = Self.combine(hits.full, index)
+            // Assemble keys only for plausible endings. A full address is
+            // two bounded, unaligned loads, including on sliced Data.
+            for i in (branded ? 2 : 5)..<bytes.count {
+                let flags = endings[Int(bytes[i])]
+                if flags & 1 != 0, i >= 5 {
+                    let head = bytes.loadUnaligned(fromByteOffset: i - 5, as: UInt32.self).bigEndian
+                    let tail = bytes.loadUnaligned(fromByteOffset: i - 1, as: UInt16.self).bigEndian
+                    if let index = full[(UInt64(head) << 16) | UInt64(tail)] {
+                        hits.full = Self.combine(hits.full, index)
+                    }
                 }
-                if branded, flags & 2 != 0, i >= 2, hits.full == nil,
-                   let index = suffix[key & 0xff_ffff] {
-                    hits.suffix = Self.combine(hits.suffix, index)
+                if branded, flags & 2 != 0, hits.full == nil {
+                    let key = UInt64(bytes[i - 2]) << 16 | UInt64(bytes[i - 1]) << 8 | UInt64(bytes[i])
+                    if let index = suffix[key] { hits.suffix = Self.combine(hits.suffix, index) }
                 }
             }
         }

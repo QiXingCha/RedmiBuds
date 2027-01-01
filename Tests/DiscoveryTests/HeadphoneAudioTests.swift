@@ -278,3 +278,41 @@ final class HeadphoneAudioTests: XCTestCase {
         audio.stop()
     }
 }
+
+extension HeadphoneAudioTests {
+    @MainActor func testPropertyBurstsCoalesceAndDeviceDiscoveryWins() async {
+        var events = [Bool]()
+        let changes = OutputNotifications { events.append($0) }
+        for i in 0..<1000 { changes.receive(discover: i == 321) }
+        XCTAssertTrue(events.isEmpty)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(events, [true])
+        changes.receive(discover: false)
+        changes.receive(discover: false)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(events, [true, false])
+        changes.receive(discover: true)
+        changes.cancel()
+        changes.receive(discover: true)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(events, [true, false])
+    }
+
+    @MainActor func testIdenticalVolumeStepsDoNotWriteOrRepublish() async {
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver)
+        audio.show(first, paired: [first])
+        var notifications = 0
+        let subscription = audio.objectWillChange.sink { notifications += 1 }
+        for _ in 0..<50 { audio.apply(.volume(0.42), from: audio.state) }
+        XCTAssertTrue(driver.commands.isEmpty)
+        XCTAssertEqual(notifications, 0)
+        driver.level = 0.25 // A hardware key changed it before the property callback.
+        audio.apply(.volume(0.42), from: audio.state)
+        XCTAssertEqual(driver.commands, [.volume(0.42)])
+        audio.apply(.volume(0.5), from: audio.state)
+        XCTAssertEqual(notifications, 1)
+        subscription.cancel()
+        audio.stop()
+    }
+}
