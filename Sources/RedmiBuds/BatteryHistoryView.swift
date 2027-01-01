@@ -126,17 +126,22 @@ private struct HistoryReadings: View {
                         }
                         Spacer()
                         Text("\(samples.count) 次读数").font(.callout).foregroundStyle(Color.panelSecondary)
-                    }
+                    }.frame(height: 23)
                     if let sample = samples.first {
                         legend(sample, reference: nil)
                         placeholder
-                        clock(sample.date, seconds: true).monospacedDigit()
+                        clock(sample.date, seconds: true).monospacedDigit().frame(height: 31)
                     } else {
                         placeholder
                     }
                 }
             }
-            .padding(16).frame(maxWidth: .infinity).panelGroup()
+            // Reserve the plot's height before the first two readings arrive.
+            // This keeps the footer and the refresh target still.
+            .padding(16)
+            .frame(maxWidth: .infinity, minHeight: 344, maxHeight: .infinity, alignment: .top)
+            .panelGroup()
+            .animation(focusAnimation, value: min(samples.count, 2))
             Text(status).font(.callout).foregroundStyle(Color.panelSecondary)
         }
         .onChange(of: samples.first?.time) { _ in
@@ -176,10 +181,15 @@ private struct HistoryReadings: View {
     private var placeholder: some View {
         VStack(spacing: 10) {
             Image(systemName: "chart.xyaxis.line").font(.system(size: 28, weight: .light))
-                .foregroundStyle(scheme == .dark ? Color.panelMint : .panelAccent)
+                .foregroundStyle(tint).frame(width: 54, height: 54)
+                .background(tint.opacity(0.08), in: Circle()).accessibilityHidden(true)
             if period != .all {
                 Text("这个时段只有一条读数").font(.system(size: 14, weight: .semibold))
-                Button("查看全部时段") { period = .all }
+                Button { period = .all } label: {
+                    Text("查看全部时段").font(.callout.weight(.medium)).foregroundStyle(tint)
+                        .padding(.horizontal, 10).frame(height: 25)
+                        .background(tint.opacity(0.09), in: Capsule()).contentShape(Capsule())
+                }.buttonStyle(.plain)
             } else {
                 Text(samples.isEmpty ? "还没有电量记录" : "下次读数后显示趋势")
                     .font(.system(size: 14, weight: .semibold))
@@ -187,7 +197,7 @@ private struct HistoryReadings: View {
                     .multilineTextAlignment(.center).lineSpacing(3)
                     .font(.callout).foregroundStyle(Color.panelSecondary)
             }
-        }.frame(height: samples.isEmpty ? 268 : 176)
+        }.frame(maxHeight: .infinity)
     }
 
     private func difference(_ change: Int?) -> (label: String, detail: String) {
@@ -398,10 +408,10 @@ private struct HistoryReadings: View {
             .accessibilityHidden(true)
             HStack(spacing: 4) {
                 if let first = samples.first, let last = samples.last {
-                    axisLabel(first.date)
+                    endpoint(first, latest: false)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if fullDuration > 1800 || period != .all { periodMenu }
-                    axisLabel(last.date)
+                    endpoint(last, latest: true)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 }
             }
@@ -410,6 +420,17 @@ private struct HistoryReadings: View {
         }
         .padding(.trailing, 5)
         .font(.system(size: 11, design: .rounded)).monospacedDigit().foregroundStyle(Color.panelSecondary)
+    }
+
+    private func endpoint(_ sample: BatteryHistory.Sample, latest: Bool) -> some View {
+        Button { select(latest ? samples.endIndex - 1 : samples.startIndex) } label: {
+            axisLabel(sample.date).frame(height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(AxisButtonStyle(tint: tint))
+        .keyboardShortcut(latest ? .rightArrow : .leftArrow, modifiers: .command)
+        .help(latest ? "回到最新读数（⌘→）" : "跳到时段首条读数（⌘←）")
+        .accessibilityLabel(latest ? "回到最新读数" : "跳到时段首条读数")
+        .accessibilityValue(Text(sample.date, format: .dateTime.month().day().hour().minute().second()))
     }
 
     private func axisLabel(_ date: Date) -> Text {
@@ -437,22 +458,45 @@ private struct HistoryReadings: View {
     private func select(_ i: Int) { selection.select(i, in: history) }
 
     private func scrubber(_ index: Int) -> some View {
-        HStack {
+        let date = samples[index].date
+        let ordinal = index - samples.startIndex + 1
+        return HStack {
             PanelIcon(label: "上一条读数", symbol: "chevron.left") { select(cursorIndex - 1) }
                 .keyboardShortcut(.leftArrow, modifiers: []).disabled(index == samples.startIndex)
             Spacer()
             let latest = index == samples.endIndex - 1
             Button { select(samples.endIndex - 1) } label: {
                 HStack(spacing: 7) {
-                    clock(samples[index].date, seconds: true).fontWeight(.medium)
+                    clock(date, seconds: true).fontWeight(.medium)
                     Text(latest ? "最新" : "回到最新").font(.callout)
                         .foregroundStyle(scheme == .dark ? Color.panelMint : .panelAccent)
                 }.monospacedDigit().contentShape(Rectangle())
             }.buttonStyle(.plain)
+                .accessibilityLabel(latest ? "最新读数" : "回到最新读数")
+                .accessibilityValue(Text("第 \(ordinal) 条，共 \(samples.count) 条，\(date, format: .dateTime.month().day().hour().minute().second())"))
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: select(cursorIndex + 1)
+                    case .decrement: select(cursorIndex - 1)
+                    @unknown default: break
+                    }
+                }
             Spacer()
             PanelIcon(label: "下一条读数", symbol: "chevron.right") { select(cursorIndex + 1) }
                 .keyboardShortcut(.rightArrow, modifiers: []).disabled(latest)
         }
+    }
+}
+
+private struct AxisButtonStyle: ButtonStyle {
+    var tint: Color
+    @State private var hover = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(hover || configuration.isPressed ? tint : Color.panelSecondary)
+            .underline(hover)
+            .onHover { hover = $0 }
     }
 }
 

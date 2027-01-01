@@ -1136,6 +1136,9 @@ extension AppDelegate {
                 guard shortcut("r", 15) else { print("刷新快捷键未生效"); exit(6) }
                 battery.simulateHistory()
                 guard battery.controlsVisible, shortcut("y", 16), page == .history(nil), !battery.controlsVisible,
+                      shortcut("\u{F702}", 123, [.command, .function, .numericPad]),
+                      shortcut("\u{F703}", 124, [.function, .numericPad]),
+                      shortcut("\u{F703}", 124, [.command, .function, .numericPad]),
                       shortcut("1", 18), shortcut("\u{F700}", 126, [.function, .numericPad]),
                       shortcut("d", 2), shortcut("\u{F701}", 125, [.function, .numericPad]),
                       shortcut("0", 29), shortcut("d", 2),
