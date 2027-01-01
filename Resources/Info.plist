@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.redmibuds.popup</string>
+    <key>CFBundleName</key><string>Redmi Buds</string>
+    <key>CFBundleDisplayName</key><string>Redmi Buds</string>
+    <key>CFBundleExecutable</key><string>RedmiBuds</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>CFBundleShortVersionString</key><string>1.5.1</string>
+    <key>CFBundleVersion</key><string>14</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>识别 REDMI Buds 和 Xiaomi Buds 的型号与开盖信号，显示连接状态和耳机上报的电量，并按你的操作切换 REDMI Buds 8 Pro 的噪声控制模式。数据仅在这台 Mac 上处理。</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>识别 REDMI Buds 和 Xiaomi Buds，在耳机开盖或连接时显示弹窗。</string>
+</dict>
+</plist>

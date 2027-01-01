@@ -1,0 +1,515 @@
+import XCTest
+import BudsCore
+@testable import RedmiBuds
+
+@MainActor
+private final class SimulatedChannel: MiWearTransport {
+    var event: ((MiWearEvent) -> Void)?
+    var isOpen = false
+    var slow = false
+    var stallsUntilDiscovery = false
+    var openRequests = [Bool]()
+    var opens: Int { openRequests.count }
+    var closes = 0
+    var writes: [[UInt8]] = []
+    var answer: (([UInt8]) -> [UInt8]?)?
+
+    func open(refreshServices: Bool) {
+        openRequests.append(refreshServices)
+        if !slow && (!stallsUntilDiscovery || refreshServices) { complete() }
+    }
+
+    func complete() {
+        isOpen = true
+        event?(.opened)
+    }
+
+    func send(_ bytes: [UInt8]) -> Bool {
+        writes.append(bytes)
+        if let response = answer?(bytes) { event?(.data(response)) }
+        return true
+    }
+
+    func close() {
+        closes += 1
+        isOpen = false
+    }
+}
+
+private func response(_ command: [UInt8], payload: [UInt8] = [], status: UInt8 = 0) -> [UInt8] {
+    [254, 220, 186, 0, command[4], 0, UInt8(payload.count + 2), status, command[7]] + payload + [239]
+}
+
+private func hint(_ mode: NoiseMode, strength: UInt8 = 0, sequence: UInt8 = 3) -> [UInt8] {
+    [254,220,186,199,244,0,6,sequence,4,0,11,mode.rawValue,strength,239]
+}
+
+final class MiWearClientTests: XCTestCase {
+    @MainActor func testBatteryAndModeUseOneChannelUntilStop() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link)
+        link.answer = { command in
+            switch command[4] {
+            case 2: return response(command, payload: [4,7,228,228,50])
+            case 242: return response(command)
+            default: return response(command, payload: [4,0,11,1,19])
+            }
+        }
+        let levels = await client.readBattery()
+        XCTAssertEqual(levels?.left?.charging, true)
+        XCTAssertEqual(levels?.caseLevel?.percent, 50)
+        let result = try await client.noise(.cancellation, strength: 19)
+        XCTAssertEqual(result.0, .cancellation)
+        XCTAssertEqual(result.1, 19)
+        XCTAssertEqual(link.opens, 1)
+        XCTAssertEqual(link.closes, 0)
+        XCTAssertEqual(link.writes.map { $0[4] }, [2, 242, 243])
+        XCTAssertEqual(link.writes.map { $0[7] }, [1, 2, 3])
+        link.complete()
+        XCTAssertEqual(link.writes.count, 3)
+        client.stop()
+        XCTAssertEqual(link.closes, 1)
+    }
+
+    @MainActor func testLateOpenNeverReplaysExpiredWrite() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link, timeout: 0.025)
+        link.slow = true
+        var recovered = 0
+        client.onLateOpen = { recovered += 1 }
+        do {
+            _ = try await client.noise(.transparency)
+            XCTFail("打开超时不应报告切换成功")
+        } catch {
+            XCTAssertEqual(error as? MiWearFailure, .opening)
+        }
+        let levels = await client.readBattery()
+        XCTAssertNil(levels)
+        XCTAssertEqual(link.opens, 1)
+        XCTAssertEqual(link.closes, 0)
+        link.complete()
+        XCTAssertEqual(recovered, 1)
+        XCTAssertTrue(link.writes.isEmpty)
+        link.answer = { response($0, payload: [4,0,11,0,0]) }
+        let state = try await client.noise()
+        XCTAssertEqual(state.0, .off)
+        XCTAssertEqual(link.writes.map { $0[4] }, [243])
+        XCTAssertEqual(link.opens, 1)
+    }
+
+    @MainActor func testMissingAckOnlyRetriesRead() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link, timeout: 0.025)
+        link.answer = { $0[4] == 242 ? nil : response($0, payload: [4,0,11,2,1]) }
+        let result = try await client.noise(.transparency, strength: 1)
+        XCTAssertEqual(result.0, .transparency)
+        XCTAssertEqual(link.writes.map { $0[4] }, [242,243])
+    }
+
+    @MainActor func testTruncatedAckDoesNotBlockReadbackOnTheSameChannel() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link, timeout: 0.03)
+        link.answer = { command in
+            if command[4] == 242 {
+                // The transport lost the tail. The apparent frame length is
+                // plausible, but longer than the following mode reply.
+                return [254, 220, 186, 0, 242, 0, 60, 0, command[7]]
+            }
+            return response(command, payload: [4, 0, 11, 2, 0])
+        }
+        let result = try await client.noise(.transparency)
+        XCTAssertEqual(result.0, .transparency)
+        XCTAssertEqual(link.writes.map { $0[4] }, [242, 243])
+        XCTAssertEqual(link.opens, 1)
+    }
+
+    @MainActor func testPauseDropsAnIncompleteNotificationButKeepsTheChannel() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link, timeout: 0.03)
+        link.answer = { response($0, payload: [4, 0, 11, 1, 19]) }
+        _ = try await client.noise()
+        link.event?(.data([254, 220, 186, 199, 244, 0, 100, 0]))
+        client.pause()
+        let state = try await client.noise()
+        XCTAssertEqual(state.0, .cancellation)
+        XCTAssertEqual(link.opens, 1)
+    }
+
+    @MainActor func testStaleReadbackWaitsAndQueriesAgain() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link)
+        var reads = 0
+        link.answer = {
+            if $0[4] == 242 { return response($0) }
+            reads += 1
+            return response($0, payload: [4,0,11,reads == 1 ? 0 : 2,0])
+        }
+        let result = try await client.noise(.transparency)
+        XCTAssertEqual(result.0, .transparency)
+        XCTAssertEqual(link.writes.map { $0[4] }, [242,243,243])
+    }
+
+    @MainActor func testRejectedCommandDoesNotAssumeSuccess() async {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link)
+        link.answer = { response($0, status: 1) }
+        do {
+            _ = try await client.noise(.off)
+            XCTFail("耳机拒绝的指令不应高亮")
+        } catch {
+            XCTAssertEqual(error as? MiWearFailure, .rejected)
+        }
+        XCTAssertEqual(link.writes.count, 1)
+    }
+
+    @MainActor func testRemoteCloseDropsPartialFramesAndNextReadReopens() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link)
+        link.answer = { response($0, payload: [4,0,11,2,1]) }
+        _ = try await client.noise()
+        link.event?(.data([254,220,186,0,243,1,255]))
+        link.event?(.failed(.closed))
+        let result = try await client.noise()
+        XCTAssertEqual(result.0, .transparency)
+        XCTAssertEqual(link.opens, 2)
+    }
+
+    @MainActor func testStopWhileOpeningDiscardsPendingCommand() async {
+        let link = SimulatedChannel()
+        link.slow = true
+        let client = MiWearClient(link)
+        let pending = Task { try await client.noise(.off) }
+        while link.opens == 0 { await Task.yield() }
+        let late = link.event
+        client.stop()
+        late?(.opened)
+        do {
+            _ = try await pending.value
+            XCTFail("断开后不应继续切换")
+        } catch {
+            XCTAssertEqual(error as? MiWearFailure, .disconnected)
+        }
+        XCTAssertTrue(link.writes.isEmpty)
+    }
+
+    @MainActor func testNotificationDuringAndBetweenReads() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link)
+        let note: [UInt8] = [254,220,186,199,241,0,2,42,0,239]
+        link.answer = {
+            guard $0[3] == 192 else { return nil }
+            return note + response($0, payload: [4,0,11,1,12])
+        }
+        let result = try await client.noise()
+        XCTAssertEqual(result.0, .cancellation)
+        link.event?(.data(Array(note.prefix(2))))
+        link.event?(.data(Array(note.dropFirst(2))))
+        let ack: [UInt8] = [254,220,186,0,241,0,2,0,42,239]
+        XCTAssertEqual(Array(link.writes.dropFirst()), [ack,ack])
+    }
+}
+
+extension MiWearClientTests {
+    @MainActor func testPauseCancelsCurrentRequestButPreservesTheLink() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link)
+        let pending = Task { try await client.noise() }
+        while link.writes.isEmpty { await Task.yield() }
+        client.pause()
+        do {
+            _ = try await pending.value
+            XCTFail("暂停后不应接收旧请求")
+        } catch {
+            XCTAssertEqual(error as? MiWearFailure, .disconnected)
+        }
+        XCTAssertTrue(client.isReady)
+        let stale = response(link.writes[0], payload: [4,0,11,0,0])
+        link.answer = { stale + response($0, payload: [4,0,11,1,19]) }
+        let current = try await client.noise()
+        XCTAssertEqual(current.0, .cancellation)
+        XCTAssertEqual(link.opens, 1)
+        XCTAssertEqual(link.closes, 0)
+        client.stop()
+    }
+
+    #if DEBUG
+    @MainActor private func waitForMode(_ session: BatterySession) async throws {
+        let end = ContinuousClock.now + .seconds(2)
+        while session.noiseBusy && ContinuousClock.now < end {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(session.noiseBusy)
+    }
+
+    @MainActor func testSessionAllowsExplicitChangeAfterInitialReadTimeout() async throws {
+        let link = SimulatedChannel()
+        let session = BatterySession()
+        session.simulateMode(nil, using: MiWearClient(link, timeout: 0.03))
+        session.updateNoise()
+        try await waitForMode(session)
+        XCTAssertNotNil(session.noiseError)
+        XCTAssertNil(session.noise)
+        XCTAssertTrue(session.supportsNoise)
+        link.answer = { command in
+            if command[4] == 242 { return response(command) }
+            return response(command, payload: [4,0,11,1,19])
+        }
+        session.updateNoise(.cancellation)
+        session.updateNoise(.transparency)
+        try await waitForMode(session)
+        XCTAssertEqual(link.writes.map { $0[4] }, [243,242,243])
+        XCTAssertEqual(session.noise, .cancellation)
+        XCTAssertNil(session.noiseError)
+        session.stop()
+        XCTAssertFalse(session.supportsNoise)
+        XCTAssertNil(session.noise)
+    }
+
+    @MainActor func testSuccessAckWithUnchangedModeDoesNotHighlightRequestedModeOrRepeatWrite() async throws {
+        let link = SimulatedChannel()
+        link.answer = { command in
+            command[4] == 242 ? response(command) : response(command, payload: [4,0,11,0,0])
+        }
+        let session = BatterySession()
+        session.controlsVisible = true
+        session.simulateMode(.off, using: MiWearClient(link))
+        session.updateNoise(.transparency, manual: true)
+        try await waitForMode(session)
+        XCTAssertEqual(session.noise, .off)
+        XCTAssertNil(session.requested)
+        XCTAssertTrue(session.noiseError?.contains("戴好两只耳机") == true)
+        XCTAssertEqual(link.writes.map { $0[4] }, [242,243,243])
+        session.stop()
+    }
+
+    @MainActor func testWornRoundTripRemembersOriginalStrengthAndIgnoresOwnEcho() async throws {
+        let link = SimulatedChannel()
+        var setting: [UInt8] = [1, 12]
+        link.answer = { command in
+            guard command[3] == 192 else { return nil }
+            if command[4] == 242 {
+                setting = Array(command[11...12])
+                return response(command) + hint(NoiseMode(rawValue: setting[0])!, strength: setting[1])
+            }
+            return response(command, payload: [4,0,11] + setting)
+        }
+        let session = BatterySession()
+        session.controlsVisible = true
+        session.simulateMode(nil, using: MiWearClient(link))
+        for target: NoiseMode? in [nil, .transparency, .cancellation] {
+            session.updateNoise(target, manual: true)
+            try await waitForMode(session)
+            XCTAssertEqual(session.noise, target ?? .cancellation)
+            XCTAssertNil(session.noiseError)
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let commands = link.writes.filter { $0[3] == 192 }
+        XCTAssertEqual(commands.map { $0[4] }, [243,242,243,242,243])
+        XCTAssertEqual(Array(commands[1][11...12]), [2,0])
+        XCTAssertEqual(Array(commands[3][11...12]), [1,12])
+        XCTAssertEqual(link.writes.filter { $0[3] == 0 }.count, 2)
+        session.stop()
+    }
+
+    @MainActor func testNotificationOnlySchedulesOneReadAndCannotOverwriteTheResult() async throws {
+        let link = SimulatedChannel()
+        link.answer = { $0[3] == 192 ? response($0, payload: [4,0,11,1,19]) : nil }
+        let session = BatterySession()
+        session.controlsVisible = true
+        session.simulateMode(.off, using: MiWearClient(link))
+        session.updateNoise()
+        try await waitForMode(session)
+        link.event?(.data(hint(.transparency) + hint(.off)))
+        XCTAssertEqual(session.noise, .cancellation)
+        try await Task.sleep(for: .milliseconds(260))
+        try await waitForMode(session)
+        XCTAssertEqual(session.noise, .cancellation)
+        XCTAssertEqual(link.writes.map { $0[4] }, [243,244,244,243])
+        link.event?(.data(hint(.off)))
+        session.controlsVisible = false
+        link.event?(.data(hint(.off)))
+        try await Task.sleep(for: .milliseconds(260))
+        XCTAssertEqual(link.writes.map { $0[4] }, [243,244,244,243,244,244])
+        session.stop()
+    }
+
+    @MainActor func testNotificationAlongsideInitialReadIsCheckedOnceWithoutPolling() async throws {
+        let link = SimulatedChannel()
+        var count = 0
+        link.answer = { command in
+            guard command[3] == 192 else { return nil }
+            count += 1
+            let payload: [UInt8] = count == 1 ? [4,0,11,0,0] : [4,0,11,1,19]
+            return response(command, payload: payload) + hint(.transparency)
+        }
+        let session = BatterySession()
+        session.controlsVisible = true
+        session.simulateMode(nil, using: MiWearClient(link))
+        session.updateNoise()
+        try await waitForMode(session)
+        XCTAssertEqual(session.noise, .off)
+        try await Task.sleep(for: .milliseconds(480))
+        XCTAssertEqual(session.noise, .cancellation)
+        XCTAssertEqual(link.writes.map { $0[4] }, [243,244,243,244])
+        session.stop()
+    }
+
+    @MainActor func testSelectingHighlightedModeChecksForAnUnreportedGestureBeforeWriting() async throws {
+        let link = SimulatedChannel()
+        var actual: NoiseMode = .off
+        link.answer = { command in
+            if command[4] == 242 {
+                actual = .off
+                return response(command)
+            }
+            return response(command, payload: [4,0,11,actual.rawValue,0])
+        }
+        let session = BatterySession()
+        session.controlsVisible = true
+        session.simulateMode(.off, using: MiWearClient(link))
+        session.updateNoise(.off, manual: true)
+        try await waitForMode(session)
+        XCTAssertEqual(link.writes.map { $0[4] }, [243])
+        actual = .transparency
+        session.updateNoise(.off, manual: true)
+        try await waitForMode(session)
+        XCTAssertEqual(link.writes.map { $0[4] }, [243,243,242,243])
+        XCTAssertEqual(link.writes[2][11], NoiseMode.off.rawValue)
+        XCTAssertEqual(session.noise, .off)
+        XCTAssertNil(session.noiseError)
+        session.stop()
+    }
+
+    @MainActor func testClosingPanelDuringReadbackDefersReleaseAndRetainsMode() async throws {
+        let link = SimulatedChannel()
+        var reads = 0
+        link.answer = {
+            if $0[4] == 242 { return response($0) }
+            reads += 1
+            return response($0, payload: [4,0,11,reads == 1 ? 0 : 2,0])
+        }
+        let session = BatterySession(idleDelay: 0.1)
+        session.controlsVisible = true
+        session.simulateMode(.off, using: MiWearClient(link))
+        session.updateNoise(.transparency, manual: true)
+        session.controlsVisible = false
+        try await waitForMode(session)
+        XCTAssertEqual(link.opens, 1)
+        XCTAssertEqual(session.noise, .transparency)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(link.closes, 1)
+        XCTAssertEqual(session.noise, .transparency)
+        session.controlsVisible = true
+        session.updateNoise()
+        try await waitForMode(session)
+        XCTAssertEqual(link.opens, 2)
+        XCTAssertEqual(link.writes.map { $0[4] }, [242,243,243,243])
+        session.stop()
+    }
+    #endif
+}
+
+extension MiWearClientTests {
+    @MainActor func testManualRetryReplacesOnlyAnExpiredOpen() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link, timeout: 0.03)
+        link.slow = true
+        let first = Task { try await client.noise() }
+        while link.opens == 0 { await Task.yield() }
+        client.retryStalledOpen()
+        XCTAssertEqual(link.closes, 0)
+        do {
+            _ = try await first.value
+            XCTFail("未就绪的通道不应该返回模式")
+        } catch {
+            XCTAssertEqual(error as? MiWearFailure, .opening)
+        }
+        link.slow = false
+        link.answer = { response($0, payload: [4,0,11,1,19]) }
+        client.retryStalledOpen()
+        let result = try await client.noise()
+        XCTAssertEqual(result.0, .cancellation)
+        XCTAssertEqual(link.opens, 2)
+        XCTAssertEqual(link.closes, 1)
+        XCTAssertEqual(link.openRequests, [false, true])
+        client.retryStalledOpen()
+        _ = try await client.noise()
+        XCTAssertEqual(link.opens, 2)
+        XCTAssertEqual(link.closes, 1)
+        XCTAssertEqual(link.writes.map { $0[4] }, [243,243])
+        client.stop()
+    }
+
+    @MainActor func testForegroundBatteryRetryRecoversStalledOpenAndSharesItWithNoise() async throws {
+        let link = SimulatedChannel()
+        link.stallsUntilDiscovery = true
+        let client = MiWearClient(link, timeout: 0.03)
+        link.answer = { command in
+            response(command, payload: command[4] == 2 ? [4,7,100,100,255] : [4,0,11,1,19])
+        }
+        let first = await client.readBattery()
+        XCTAssertNil(first)
+        XCTAssertTrue(link.writes.isEmpty)
+        let second = await client.readBattery(retryOpen: true)
+        let current = try await client.noise()
+        XCTAssertEqual(second?.left?.percent, 100)
+        XCTAssertEqual(current.0, .cancellation)
+        XCTAssertEqual(current.1, 19)
+        XCTAssertEqual(link.openRequests, [false, true])
+        XCTAssertEqual(link.writes.map { $0[4] }, [2,243])
+        client.stop()
+    }
+
+    @MainActor func testPanelReadCanRecoverAndDoesNotReopenAHealthyChannel() async throws {
+        let link = SimulatedChannel()
+        link.stallsUntilDiscovery = true
+        link.answer = { response($0, payload: [4,0,11,0,0]) }
+        let client = MiWearClient(link, timeout: 0.025)
+        let state = try await client.noise(retryOpen: true)
+        XCTAssertEqual(state.0, .off)
+        _ = try await client.noise(retryOpen: true)
+        XCTAssertEqual(link.openRequests, [false, true])
+        XCTAssertEqual(link.closes, 1)
+        XCTAssertEqual(link.writes.map { $0[4] }, [243,243])
+        client.stop()
+    }
+
+    @MainActor func testAutomaticRecoveryIsBoundedAndNeverRetriesASetting() async throws {
+        for target: NoiseMode? in [nil, .transparency] {
+            let link = SimulatedChannel()
+            link.slow = true
+            let client = MiWearClient(link, timeout: 0.02)
+            do {
+                _ = try await client.noise(target, retryOpen: true)
+                XCTFail("超时不能算作成功")
+            } catch {
+                XCTAssertEqual(error as? MiWearFailure, .opening)
+            }
+            XCTAssertEqual(link.openRequests, target == nil ? [false,true] : [false])
+            link.complete()
+            XCTAssertTrue(link.writes.isEmpty)
+            client.stop()
+        }
+    }
+
+    @MainActor func testIdleReleasePreservesPendingReadAndClearsPartialFrames() async throws {
+        let link = SimulatedChannel()
+        let client = MiWearClient(link)
+        let pending = Task { try await client.noise() }
+        while link.writes.isEmpty { await Task.yield() }
+        client.releaseIfIdle()
+        XCTAssertEqual(link.closes, 0)
+        link.event?(.data(response(link.writes[0], payload: [4,0,11,1,19])))
+        _ = try await pending.value
+        link.event?(.data([254,220,186,199,244,0,64]))
+        client.releaseIfIdle()
+        client.releaseIfIdle()
+        XCTAssertEqual(link.closes, 1)
+        XCTAssertFalse(client.isReady)
+        link.answer = { response($0, payload: [4,0,11,2,1]) }
+        let updated = try await client.noise()
+        XCTAssertEqual(updated.0, .transparency)
+        XCTAssertEqual(link.openRequests, [false, false])
+        client.stop()
+    }
+}
