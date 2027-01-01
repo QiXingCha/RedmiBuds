@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import BudsCore
 @testable import RedmiBuds
@@ -211,19 +212,25 @@ final class HeadphoneAudioTests: XCTestCase {
         audio.stop()
     }
 
-    @MainActor func testSwitchTimeoutDoesNotRetryOrImplySuccess() async throws {
+    @MainActor func testSwitchTimeoutDoesNotRetryOrImplySuccess() async {
         let driver = SimulatedAudio()
         driver.current = 99
         driver.delayRoute = true
         let audio = HeadphoneAudio(hardware: driver, confirmationDelay: .milliseconds(35))
         audio.show(first, paired: [first])
+        // The confirmation task may not start immediately on a busy runner.
+        // Wait for its published result instead of racing it with a second sleep.
+        let timedOut = expectation(description: "等待输出切换超时")
+        let subscription = audio.$error.compactMap { $0 }.sink { _ in timedOut.fulfill() }
+        defer { subscription.cancel(); audio.stop() }
         audio.apply(.useHeadphones, from: audio.state)
-        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(audio.switching)
+        XCTAssertNil(audio.error)
+        await fulfillment(of: [timedOut], timeout: 3)
         XCTAssertFalse(audio.switching)
         XCTAssertFalse(audio.state.isCurrent)
-        XCTAssertNotNil(audio.error)
+        XCTAssertEqual(audio.error, "未能切换输出")
         XCTAssertEqual(driver.commands, [.useHeadphones])
-        audio.stop()
     }
 
     @MainActor func testLateDuplicateOutputPreventsSwitchEvenBeforeNotification() async {
