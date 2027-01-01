@@ -31,6 +31,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private var attempt: DispatchWorkItem?
     private var quietUntil: TimeInterval = 0
     private var panel: NSPopover?
+    private var dashboardRefresh: DispatchWorkItem?
+    private var recentDashboard: NSPopover?
+    private var dashboardExpiry: Timer?
     private enum Page: Equatable {
         case dashboard, settings, history(BatteryHistory.Part?, period: HistoryPeriod = .all), historyPreview
         static let animation = Animation.timingCurve(0.24, 0.74, 0.25, 1, duration: 0.28)
@@ -103,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.target = self
         status.button?.action = #selector(togglePanel)
-        status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        status.button?.sendAction(on: [.leftMouseDown, .rightMouseUp])
         status.button?.setAccessibilityHelp("点按打开控制面板，右键点按打开快捷菜单")
     }
 
@@ -163,6 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelDashboardRefresh()
+        discardDashboard()
         audio.stop()
         battery.stop()
     }
@@ -184,6 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
 
     private func pause() {
         panel?.close()
+        discardDashboard()
         audio.stop()
         popup.hide()
         radio.enabled = false
@@ -332,8 +338,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private func connectionChanged(_ source: String) {
         let connected = classic.connected
         let changed = selected != classic.selected
+        if changed || connected != presence.connected { discardDashboard() }
         defer {
-            if panel?.isShown == true { syncPanelControls(targetChanged: changed) }
+            if panel?.isShown == true, dashboardRefresh == nil { syncPanelControls(targetChanged: changed) }
             objectWillChange.send()
         }
         if case .history = page, changed || !connected { page = .dashboard }
@@ -519,7 +526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     // Only the dashboard displays output and noise controls. Switching pages
     // preserves in-flight readbacks but doesn't hold the link open indefinitely.
     private func syncPanelControls(targetChanged: Bool = false) {
-        let active = !paused && presence.connected && page == .dashboard
+        let active = !paused && presence.connected && panel?.isShown == true && page == .dashboard
         let entering = active && !battery.controlsVisible
         battery.controlsVisible = active
         guard !paused, presence.connected else { audio.stop(); return }
@@ -529,8 +536,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     }
 
     private func showPage(_ destination: Page) {
+        cancelDashboardRefresh()
         page = destination
         syncPanelControls()
+    }
+
+    private func cancelDashboardRefresh() {
+        dashboardRefresh?.cancel()
+        dashboardRefresh = nil
+    }
+
+    private var checkingOutput: Bool {
+        panel != nil && presence.connected && !battery.controlsVisible && audio.state == OutputState()
+    }
+
+    // Present the last reading first. Enumerating paired devices and installing
+    // audio listeners can otherwise hold up the status button's mouse event.
+    private func refreshAfterOpening(_ panel: NSPopover) {
+        let refresh = DispatchWorkItem { [weak self, weak panel] in
+            guard let self, let panel, self.panel === panel else { return }
+            defer { self.dashboardRefresh = nil }
+            guard panel.isShown, self.page == .dashboard, !self.paused else { return }
+            let checkingOutput = self.checkingOutput
+            self.classic.updateDevice()
+            self.syncPanelControls()
+            if checkingOutput { self.objectWillChange.send() }
+            if self.presence.connected, self.levels?.earPercent == nil { self.battery.refresh() }
+        }
+        dashboardRefresh = refresh
+        DispatchQueue.main.async(execute: refresh)
     }
 
     private func refreshPanel() {
@@ -581,31 +615,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         showPanel()
     }
 
-    private enum PanelEntry {
+    private enum PanelEntry: Equatable {
         case dashboard, settings, choose, history(Headset)
+    }
+
+    private func takeDashboard() -> NSPopover? {
+        dashboardExpiry?.invalidate()
+        dashboardExpiry = nil
+        defer { recentDashboard = nil }
+        return recentDashboard
+    }
+
+    private func discardDashboard() {
+        guard let cached = takeDashboard() else { return }
+        cached.contentViewController = nil
+        audio.stop()
     }
 
     private func showPanel(_ entry: PanelEntry = .dashboard) {
         guard let button = status.button, !paused else { return }
         let shown = panel?.isShown == true
-        if !shown { classic.updateDevice() }
+        if !shown, entry != .dashboard {
+            discardDashboard()
+            classic.updateDevice()
+        }
+        let destination: Page
         switch entry {
-        case .dashboard: showPage(.dashboard)
-        case .settings: showPage(.settings)
-        case .choose: showPage(classic.paired.isEmpty ? .dashboard : .settings)
+        case .dashboard: destination = .dashboard
+        case .settings: destination = .settings
+        case .choose: destination = classic.paired.isEmpty ? .dashboard : .settings
         case .history(let target):
             // A connection event may have switched headsets during menu tracking.
             guard historyTarget == target else { return }
-            showPage(.history(nil))
+            destination = .history(nil)
         }
-        guard !shown else { return }
-        if page == .dashboard, presence.connected, levels?.earPercent == nil { battery.refresh() }
-        let panel = NSPopover()
-        panel.behavior = .transient
-        panel.delegate = self
+        if shown { showPage(destination); return }
+        page = destination
+        let panel = takeDashboard() ?? NSPopover()
         self.panel = panel
-        panel.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        panel.contentViewController = NSHostingController(rootView: Controls(app: self))
+        if panel.contentViewController == nil {
+            panel.behavior = .transient
+            panel.delegate = self
+            // AppKit delays didClose until the popover animation finishes.
+            // A second click in that interval can close the same panel twice.
+            panel.animates = false
+            panel.contentViewController = NSHostingController(rootView: Controls(app: self))
+        }
         let event = NSApp.currentEvent?.type
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         // AppKit initially focuses Settings. Leave pointer-opened cards at the
@@ -613,15 +668,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         if event != .keyDown && event != .keyUp {
             panel.contentViewController?.view.window?.makeFirstResponder(nil)
         }
+        if destination == .dashboard, panel.isShown { refreshAfterOpening(panel) }
     }
 
     func popoverDidClose(_ notification: Notification) {
         guard let closed = notification.object as? NSPopover else { return }
-        closed.contentViewController = nil
-        guard closed === panel else { return }
+        guard closed === panel else { closed.contentViewController = nil; return }
+        cancelDashboardRefresh()
         panel = nil
         battery.controlsVisible = false
-        audio.stop()
+        guard !paused, page == .dashboard else {
+            closed.contentViewController = nil
+            audio.stop()
+            return
+        }
+        // A second click can reuse AppKit's window and the already sized
+        // SwiftUI dashboard. Never keep listeners running while it is closed.
+        audio.suspend()
+        recentDashboard = closed
+        let expiry = Timer(timeInterval: 3, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.discardDashboard() }
+        }
+        dashboardExpiry = expiry
+        RunLoop.main.add(expiry, forMode: .common)
     }
 
     @MainActor private struct Controls: View {
@@ -788,11 +857,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                         if battery.supportsNoise {
                             NoiseControls(mode: battery.noise, pending: battery.requested, busy: battery.noiseBusy,
                                           error: battery.noiseError,
-                                          select: { battery.updateNoise($0, manual: true) })
+                                          select: { mode in
+                                              guard battery.controlsVisible else { return }
+                                              battery.updateNoise(mode, manual: true)
+                                          })
                                 .disabled(learning || !ready)
                             Divider()
                         }
-                        OutputControls(audio: app.audio) { leave(app.openSound) }
+                        OutputControls(audio: app.audio, checking: app.checkingOutput) { leave(app.openSound) }
                     }
                     .padding(.vertical, 13).padding(.horizontal, 14).panelGroup()
                 } else {
@@ -1089,7 +1161,60 @@ extension AppDelegate {
         while panel != nil && Date() < timeout {
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
         }
-        precondition(!closing.isShown && panel == nil && closing.contentViewController == nil)
+        precondition(!closing.isShown && panel == nil && !battery.controlsVisible)
+        precondition(closing === recentDashboard || closing.contentViewController == nil)
+    }
+
+    func checkPanelToggle() {
+        makeStatusItem()
+        defer { NSStatusBar.system.removeStatusItem(status) }
+        samplePanel("connected", includePairing: false)
+        setIcon()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        weak var cached: NSPopover?
+        weak var controller: NSViewController?
+        autoreleasepool {
+            PanelToggleCheck().run(button: status.button!, toggle: togglePanel,
+                                   isOpen: { self.panel?.isShown == true })
+            precondition(panel == nil && !battery.controlsVisible && dashboardRefresh == nil)
+            cached = recentDashboard
+            controller = cached?.contentViewController
+            precondition(controller != nil)
+            // Close again before the queued device refresh can start.
+            togglePanel()
+            precondition(panel === cached && dashboardRefresh != nil && !battery.controlsVisible)
+            guard let window = controller?.view.window, window.firstResponder === window else { exit(15) }
+            togglePanel()
+            precondition(panel == nil && recentDashboard === cached && dashboardRefresh == nil)
+        }
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while (cached != nil || controller != nil), Date() < deadline {
+            autoreleasepool { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+        }
+        guard cached == nil, controller == nil, dashboardExpiry == nil, !battery.controlsVisible else {
+            print("首页或视图控制器未释放，或关闭后仍在监听")
+            exit(13)
+        }
+        togglePanel()
+        showPage(.settings)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        precondition(!battery.controlsVisible && dashboardRefresh == nil)
+        panel?.close()
+        precondition(panel == nil && recentDashboard == nil)
+        togglePanel()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        precondition(page == .dashboard && battery.controlsVisible)
+        panel?.close()
+        precondition(recentDashboard != nil)
+        // The offline connection has no selected headset, unlike the fixture.
+        connectionChanged("模拟断开")
+        precondition(!presence.connected && recentDashboard == nil && dashboardExpiry == nil)
+        togglePanel()
+        panel?.close()
+        precondition(recentDashboard != nil)
+        activityChanged(Notification(name: NSWorkspace.willSleepNotification))
+        precondition(recentDashboard == nil && dashboardExpiry == nil && !battery.controlsVisible)
+        print("首页复用、快速关闭、切页、超时释放、断开连接和休眠清理通过检查")
     }
 
     /// A real popover takes keyboard focus differently from the offscreen renderer.

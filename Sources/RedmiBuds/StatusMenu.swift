@@ -13,7 +13,7 @@ final class StatusMenu: NSMenu {
     static func requested(by event: NSEvent?) -> Bool {
         guard let event else { return false }
         return event.type == .rightMouseUp ||
-            (event.type == .leftMouseUp && event.modifierFlags.contains(.control))
+            (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
     }
 
     init(heading: String, levels: Levels?, historyTarget: Headset?, learning: Bool, deadline: Date?) {
