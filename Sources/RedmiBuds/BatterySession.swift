@@ -65,6 +65,19 @@ final class BatterySession {
         }
         onNoiseChange()
     }
+    func simulateLongHistory(gap: Bool) {
+        watch.clear()
+        let end = now, midnight = Calendar.current.startOfDay(for: Date())
+        for i in 0..<240 {
+            if gap && (217..<239).contains(i) { continue }
+            let offset = TimeInterval((i - 239) * 180)
+            let remaining = 99 - (i % 120) * 2 / 3
+            let levels = Levels([UInt8(remaining - 5), UInt8(remaining), UInt8(96 - i / 6)])!
+            if i == 120 { watch.miss(at: end + offset - 60) }
+            watch.receive(levels, at: end + offset, date: midnight.addingTimeInterval(900 + offset))
+        }
+        onNoiseChange()
+    }
     #endif
     var onNoiseChange: () -> Void = {}
     var trace: (String) -> Void = { _ in }

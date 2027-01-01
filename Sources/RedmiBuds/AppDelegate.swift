@@ -32,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private var quietUntil: TimeInterval = 0
     private var panel: NSPopover?
     private enum Page: Equatable {
-        case dashboard, settings, history(BatteryHistory.Part?), historyPreview
+        case dashboard, settings, history(BatteryHistory.Part?, period: HistoryPeriod = .all), historyPreview
         static let animation = Animation.timingCurve(0.24, 0.74, 0.25, 1, duration: 0.28)
     }
     @Published private var page: Page = .dashboard
@@ -614,7 +614,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                 ZStack(alignment: .top) {
                     switch app.page {
                     case .dashboard: dashboard.transition(transition(.leading))
-                    case .history(let part): history(part).transition(transition(.trailing))
+                    case .history(let part, let period):
+                        history(part, period: period).transition(transition(.trailing))
                     case .settings, .historyPreview:
                         ZStack(alignment: .top) {
                             if app.page == .settings {
@@ -689,11 +690,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
             }
         }
 
-        private func history(_ part: BatteryHistory.Part?) -> some View {
+        private func history(_ part: BatteryHistory.Part?, period: HistoryPeriod) -> some View {
             VStack(spacing: 14) {
                 pageHeader("电量记录")
                 BatteryHistoryView(history: battery.watch.history, automatic: battery.watch.enabled,
-                                   reading: battery.reading, failed: battery.watch.lastReadFailed, focus: part)
+                                   reading: battery.reading, failed: battery.watch.lastReadFailed,
+                                   focus: part, period: period)
             }
         }
 
@@ -898,6 +900,8 @@ extension AppDelegate {
         if name == "settings" { page = .settings }
         else if name == "history-preview" { page = .historyPreview }
         else if name == "history-focus" { page = .history(.box) }
+        else if name == "history-recent" { page = .history(.left, period: .halfHour) }
+        else if name == "history-gap" { page = .history(nil, period: .hour) }
         else { page = name.hasPrefix("history") ? .history(nil) : .dashboard }
         prompts.setPause(until: name == "snoozed" ? Date(timeIntervalSinceNow: 3600) : nil)
         var levels = Levels([86, 92, 74])
@@ -924,6 +928,9 @@ extension AppDelegate {
                              error: name == "error" ? "模式未变，请戴好两只耳机再试" : nil, alert: .twenty)
         if ["history", "history-mixed", "history-focus"].contains(name) {
             battery.simulateHistory(mixed: name != "history")
+        }
+        if ["history-dense", "history-recent", "history-gap"].contains(name) {
+            battery.simulateLongHistory(gap: name == "history-gap")
         }
         let device = HeadphoneOutput(id: 12, uid: address + ":output", model: model)
         if name == "speaker" {
@@ -954,7 +961,8 @@ extension AppDelegate {
         try withPanelPreview(pair, dark: false) { view in
             try savePanelFrame(view, to: folder.appendingPathComponent("overview.png"))
         }
-        for name in ["connected", "history", "history-mixed", "history-focus", "history-one", "history-empty", "history-preview", "snoozed",
+        for name in ["connected", "history", "history-mixed", "history-focus", "history-dense", "history-recent",
+                     "history-gap", "history-one", "history-empty", "history-preview", "snoozed",
                      "transparent", "off", "speaker", "unavailable", "low", "charging",
                      "case", "single", "other", "error", "settings", "idle", "nearby", "unpaired", "permission",
                      "disabled", "choose", "audio-only", "audio-permission"] {
@@ -1064,6 +1072,20 @@ extension AppDelegate {
         print("首次打开和重开时均未自动聚焦按钮")
     }
 
+    /// Drag inside the offscreen chart from 10:15 to 11:15. Events go only
+    /// to the preview window and never move the user's pointer.
+    private func previewDrag(_ step: Int, in view: NSView) {
+        guard let window = view.window else { return }
+        let kind: NSEvent.EventType = step == 0 ? .leftMouseDown : (step == 16 ? .leftMouseUp : .leftMouseDragged)
+        let x = 72 + 247 * (1.0 / 6 + Double(step) / 24)
+        let point = NSPoint(x: x, y: view.isFlipped ? 271 : view.bounds.height - 271)
+        if let event = NSEvent.mouseEvent(with: kind, location: view.convert(point, to: nil),
+                                          modifierFlags: [], timestamp: uptime, windowNumber: window.windowNumber,
+                                          context: nil, eventNumber: step, clickCount: 1, pressure: 1) {
+            window.sendEvent(event)
+        }
+    }
+
     /// Render the actual SwiftUI controls without starting discovery or opening a radio channel.
     func renderControls(at folder: URL) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1071,13 +1093,13 @@ extension AppDelegate {
         battery.onNoiseChange = { [weak self] in self?.objectWillChange.send() }
         battery.simulateMode(.off)
         try withPanelPreview(Controls(app: self), dark: false) { view in
-            for i in 0..<260 {
+            for i in 0..<290 {
                 if i == 10 { battery.simulateMode(.transparency) }
                 if i == 42 { battery.simulateMode(.cancellation) }
                 if i == 76 { battery.simulateMode(.off) }
-                if i == 100 || i == 139 || i == 219 || i == 238 {
+                if i == 100 || i == 139 || i == 249 || i == 268 {
                     withAnimation(Page.animation) {
-                        page = i == 139 ? .historyPreview : (i == 238 ? .dashboard : .settings)
+                        page = i == 139 ? .historyPreview : (i == 268 ? .dashboard : .settings)
                     }
                 }
                 if let window = view.window {
@@ -1089,6 +1111,7 @@ extension AppDelegate {
                     if i == 190 { _ = sendKey("\u{F701}", 125, to: window, modifiers: [.function, .numericPad]) }
                     if i == 200 { _ = sendKey("\u{F700}", 126, to: window, modifiers: [.function, .numericPad]) }
                     if i == 210 { _ = sendKey("0", 29, to: window) }
+                    if (219...235).contains(i) { previewDrag(i - 219, in: view) }
                 }
                 let next = Date(timeIntervalSinceNow: 1.0 / 25)
                 try autoreleasepool {
