@@ -106,6 +106,35 @@ final class HeadphoneAudioTests: XCTestCase {
         XCTAssertEqual(audio.state, OutputState())
     }
 
+    @MainActor func testLeavingDashboardStopsReadsAndWritesUntilRouteIsRevalidated() async {
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver)
+        audio.show(first, paired: [first])
+        let frame = audio.state
+        let late = driver.changed
+        let reads = driver.reads
+        audio.suspend()
+        XCTAssertEqual(driver.observed, 0)
+        XCTAssertEqual(audio.state, frame) // Preserve the outgoing transition.
+        driver.current = 99
+        for _ in 0..<100 {
+            late?(true)
+            audio.reload()
+            audio.apply(.volume(0.2), from: frame)
+            audio.rememberVolume(from: frame)
+        }
+        XCTAssertNil(audio.favoriteVolume)
+        XCTAssertEqual(driver.reads, reads)
+        XCTAssertTrue(driver.commands.isEmpty)
+        audio.show(first, paired: [first])
+        XCTAssertEqual(driver.observed, 1)
+        XCTAssertEqual(audio.state.currentID, 99)
+        audio.apply(.mute(true), from: frame)
+        XCTAssertTrue(driver.commands.isEmpty)
+        audio.stop()
+        XCTAssertEqual(driver.observed, 0)
+    }
+
     @MainActor func testMuteAndVolumeReflectTheDeviceAndNeverImplicitlyUnmute() async {
         let driver = SimulatedAudio()
         let audio = HeadphoneAudio(hardware: driver)

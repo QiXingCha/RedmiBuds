@@ -104,7 +104,8 @@ final class HeadphoneAudio: ObservableObject {
     // One explicit preference shared across headphones. No device identifiers
     // on disk, and neither saving nor reconnecting sends an audio command.
     func rememberVolume(from displayed: OutputState) {
-        guard displayed == state, let volume = displayed.volume, displayed.allows(.volume(volume)) else { return }
+        guard headset != nil, displayed == state, let volume = displayed.volume,
+              displayed.allows(.volume(volume)) else { return }
         preferences?.set(volume, forKey: Self.volumeKey)
         favoriteVolume = volume
     }
@@ -119,7 +120,9 @@ final class HeadphoneAudio: ObservableObject {
         apply(.volume(favoriteVolume), from: displayed)
     }
 
-    func stop() {
+    // Keep the last frame intact as the dashboard slides away. No listeners,
+    // callbacks or writes remain active, and show() will revalidate the route.
+    func suspend() {
         removeListeners?()
         removeListeners = nil
         confirmation?.cancel()
@@ -128,6 +131,10 @@ final class HeadphoneAudio: ObservableObject {
         paired = []
         if switching { switching = false }
         if error != nil { error = nil }
+    }
+
+    func stop() {
+        suspend()
         if state != OutputState() { state = OutputState() }
     }
 

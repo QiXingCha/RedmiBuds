@@ -192,7 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         prompts.checkClock()
         classic.resume()
         updateScanning()
-        if presence.connected { battery.bind(selected, device: classic.device) }
+        if presence.connected { bindBattery() }
     }
 
     private func setIcon() {
@@ -309,13 +309,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         }
     }
 
-    private func connectionChanged(_ source: String) {
-        defer {
-            if panel?.isShown == true { syncAudio() }
-            objectWillChange.send()
+    private func bindBattery() {
+        guard let selected, let address = selected.address, address == classic.device?.addressString else {
+            battery.stop()
+            return
         }
+        battery.bind(selected) {
+            MiWearChannel(address: address) { [weak classic] in classic?.device }
+        }
+    }
+
+    private func connectionChanged(_ source: String) {
         let connected = classic.connected
         let changed = selected != classic.selected
+        defer {
+            if panel?.isShown == true { syncPanelControls(targetChanged: changed) }
+            objectWillChange.send()
+        }
         if case .history = page, changed || !connected { page = .dashboard }
         let priorLearning = radio.isLearning
         radio.update(selected: classic.selected, paired: classic.paired, connected: connected)
@@ -336,7 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         }
         if !changed && connected == presence.connected {
             if connected && !paused {
-                battery.bind(selected, device: classic.device)
+                bindBattery()
                 popup.updateBattery(cardBattery)
             }
             return
@@ -346,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         attempt?.cancel()
         attempt = nil
         if connected {
-            if !paused { battery.bind(selected, device: classic.device) }
+            if !paused { bindBattery() }
             let completing = popup.visible && popup.model.mode == .connecting
             if prompts.shouldPresentConnection(action, completingRequest: completing)
                 && !paused && !inGuide && !(popup.visible && popup.model.mode.isPreview) {
@@ -359,7 +369,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
             if popup.visible && !inGuide && !popup.model.mode.isPreview { popup.hide() }
         }
         setIcon()
-        if panel?.isShown == true && connected { battery.updateNoise() }
     }
 
     @objc private func showCurrent() {
@@ -497,18 +506,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     }
     @objc private func quit() { NSApp.terminate(nil) }
 
-    private func syncAudio() {
+    // Only the dashboard displays output and noise controls. Switching pages
+    // preserves in-flight readbacks but doesn't hold the link open indefinitely.
+    private func syncPanelControls(targetChanged: Bool = false) {
+        let active = !paused && presence.connected && page == .dashboard
+        let entering = active && !battery.controlsVisible
+        battery.controlsVisible = active
         guard !paused, presence.connected else { audio.stop(); return }
+        guard active else { audio.suspend(); return }
         audio.show(selected, paired: state == .poweredOn ? classic.paired : [])
+        if entering || targetChanged { battery.updateNoise() }
+    }
+
+    private func showPage(_ destination: Page) {
+        page = destination
+        syncPanelControls()
     }
 
     private func refreshPanel() {
         guard !paused, !radio.isLearning, state == .poweredOn, presence.connected,
-              !battery.reading, !battery.noiseBusy, let target = selected else { return }
+              !battery.reading, page != .dashboard || !battery.noiseBusy, let target = selected else { return }
         classic.updateDevice()
         guard selected == target, presence.connected, classic.device != nil else { return }
-        audio.reload()
-        battery.updateNoise(manual: true)
+        if page == .dashboard {
+            audio.reload()
+            battery.updateNoise(manual: true)
+        }
         battery.refresh(.retry)
     }
 
@@ -520,17 +543,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private func showPanel(startInSettings: Bool = false) {
         guard let button = status.button, !paused else { return }
         if panel?.isShown == true {
-            page = startInSettings && !classic.paired.isEmpty ? .settings : .dashboard
+            showPage(startInSettings && !classic.paired.isEmpty ? .settings : .dashboard)
             return
         }
-        battery.controlsVisible = true
         classic.updateDevice()
-        if presence.connected {
-            battery.updateNoise()
-            if levels?.earPercent == nil { battery.refresh() }
-        }
-        syncAudio()
-        page = startInSettings && !classic.paired.isEmpty ? .settings : .dashboard
+        showPage(startInSettings && !classic.paired.isEmpty ? .settings : .dashboard)
+        if page == .dashboard, presence.connected, levels?.earPercent == nil { battery.refresh() }
         let panel = NSPopover()
         panel.behavior = .transient
         panel.delegate = self
@@ -647,13 +665,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
 
         private func navigate(to page: Page) {
             withAnimation(reduced ? nil : Page.animation) {
-                app.page = page
+                app.showPage(page)
             }
         }
 
         private var refreshButton: some View {
-            let busy = battery.reading || battery.noiseBusy
-            return PanelIcon(label: "刷新耳机状态", symbol: "arrow.clockwise", busy: busy, action: app.refreshPanel)
+            let dashboard = app.page == .dashboard
+            let busy = battery.reading || (dashboard && battery.noiseBusy)
+            return PanelIcon(label: dashboard ? "刷新耳机状态" : "刷新电量记录", symbol: "arrow.clockwise",
+                             busy: busy, action: app.refreshPanel)
                 .keyboardShortcut("r", modifiers: .command).disabled(learning || busy || !canRefresh)
         }
 
@@ -1001,18 +1021,21 @@ extension AppDelegate {
             if example == "connected" {
                 guard shortcut("r", 15) else { print("刷新快捷键未生效"); exit(6) }
                 battery.simulateHistory()
-                guard shortcut("y", 16), page == .history(nil),
+                guard battery.controlsVisible, shortcut("y", 16), page == .history(nil), !battery.controlsVisible,
                       shortcut("1", 18), shortcut("\u{F700}", 126, [.function, .numericPad]),
                       shortcut("d", 2), shortcut("\u{F701}", 125, [.function, .numericPad]),
                       shortcut("0", 29), shortcut("d", 2),
                       let view = panel.contentViewController?.view,
                       view.bounds.height >= view.fittingSize.height - 1,
-                      shortcut("r", 15), shortcut("[", 33), page == .dashboard else {
+                      shortcut("r", 15), shortcut("[", 33), page == .dashboard, battery.controlsVisible else {
                     print("电量记录导航、布局或刷新检查失败")
                     exit(9)
                 }
             }
-            guard shortcut(",", 43), page == .settings else { print("设置快捷键未生效"); exit(7) }
+            guard shortcut(",", 43), page == .settings, !battery.controlsVisible else {
+                print("设置快捷键或首页控制释放检查失败")
+                exit(7)
+            }
             print(example, "面板快捷键通过检查")
             panel.close()
             let timeout = Date(timeIntervalSinceNow: 2)

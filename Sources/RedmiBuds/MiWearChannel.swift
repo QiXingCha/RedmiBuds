@@ -23,19 +23,25 @@ protocol MiWearTransport: AnyObject {
 /// device must not open a second channel after a retry or a device switch.
 @MainActor
 final class MiWearChannel: MiWearTransport {
-    private let device: IOBluetoothDevice
+    private let currentDevice: () -> IOBluetoothDevice?
     private let address: String
     private var attempt: RFCOMMAttempt?
     var event: ((MiWearEvent) -> Void)?
     var isOpen: Bool { attempt?.isOpen == true }
 
-    init(device: IOBluetoothDevice, address: String) {
-        self.device = device
+    init(address: String, currentDevice: @escaping () -> IOBluetoothDevice?) {
         self.address = address
+        self.currentDevice = currentDevice
     }
 
     func open(refreshServices: Bool) {
         close()
+        // Each new attempt uses the latest wrapper for the original target.
+        // An existing attempt keeps its own delegate and identity checks.
+        guard let device = currentDevice(), device.addressString == address else {
+            event?(.failed(.disconnected))
+            return
+        }
         let next = RFCOMMAttempt(device: device, address: address)
         attempt = next
         next.event = event
