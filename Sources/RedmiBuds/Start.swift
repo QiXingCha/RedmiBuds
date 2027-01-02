@@ -212,10 +212,15 @@ struct RedmiBudsApp {
         case .check(let check):
             app.finishLaunching()
             switch check {
-            case .focus: AppDelegate().checkPanelFocus()
+            case .focus:
+                let suite = "RedmiBudsPanelCheck-" + UUID().uuidString
+                guard let preferences = UserDefaults(suiteName: suite) else { exit(16) }
+                defer { preferences.removePersistentDomain(forName: suite) }
+                AppDelegate(preferences: preferences).checkPanelFocus()
             case .toggle: AppDelegate().checkPanelToggle()
             case .motion: checkMotion()
             case .product: checkProduct()
+            case .volume: VolumeSliderCheck.run()
             }
             return
         case .render(let scene, let path):
@@ -234,7 +239,7 @@ struct RedmiBudsApp {
         default: break
         }
         #endif
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(preferences: .standard)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }

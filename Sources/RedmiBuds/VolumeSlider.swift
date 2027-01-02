@@ -1,21 +1,79 @@
 import SwiftUI
 
-/// Draw a legible track even in an inactive menu bar popover. NSSlider still
-/// owns pointer tracking, keyboard navigation, focus and accessibility.
-struct VolumeSlider: NSViewRepresentable {
+/// Only a preset recall supplies an animated transaction. Interpolate the
+/// visual position, never send animation frames to the output device.
+struct VolumeSlider: View, Animatable {
     let value: Float
     let muted: Bool
-    let change: (Float) -> Void
+    let change: (Float, VolumeDrag?) -> Float?
+    var animatableData: Float
+
+    init(value: Float, muted: Bool, change: @escaping (Float, VolumeDrag?) -> Float?) {
+        self.value = value
+        self.muted = muted
+        self.change = change
+        animatableData = value
+    }
+
+    var body: some View {
+        NativeVolumeSlider(value: value, position: animatableData, muted: muted, change: change)
+    }
+}
+
+/// Draw a legible track even in an inactive menu bar popover. NSSlider still
+/// owns pointer tracking, keyboard navigation, focus and accessibility.
+private struct NativeVolumeSlider: NSViewRepresentable {
+    let value, position: Float
+    let muted: Bool
+    let change: (Float, VolumeDrag?) -> Float?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.panelPalette) private var colors
     @Environment(\.colorSchemeContrast) private var contrast
 
     final class Control: NSSlider {
-        var change: ((Float) -> Void)?
-        @objc func moved() { change?(floatValue / 100) }
+        var change: ((Float, VolumeDrag?) -> Float?)?
+        private var drag: VolumeDrag?
+        private var confirmed: Float = 0
+
+        func display(_ value: Float, position: Float? = nil) {
+            confirmed = value
+            let level = (position ?? value) * 100
+            if drag == nil && floatValue != level { floatValue = level }
+            let label = "\(Int((value * 100).rounded()))%"
+            if accessibilityValueDescription() != label { setAccessibilityValueDescription(label) }
+        }
+
+        override func keyDown(with event: NSEvent) {
+            // Keyboard steps are relative to the confirmed volume, including
+            // when the key interrupts a moving preset indicator.
+            display(confirmed)
+            super.keyDown(with: event)
+        }
+
+        @objc func moved() {
+            let value = floatValue / 100
+            if let drag { drag.move(to: value) }
+            else if let actual = change?(value, nil) { display(actual) }
+        }
+
+        // Keep the route captured at mouse-down. Readbacks during tracking
+        // must not pull the knob back to the last sampled pointer position.
+        override func mouseDown(with event: NSEvent) {
+            guard isEnabled, let change else { return }
+            drag = VolumeDrag { [weak self] value, drag in
+                guard let self, let actual = change(value, drag) else { drag.finish(commit: false); return }
+                self.display(actual)
+            }
+            super.mouseDown(with: event)
+            drag?.finish(commit: window?.isVisible == true && isEnabled)
+            drag = nil
+            display(confirmed)
+        }
+
+        func cancelDrag() { drag?.finish(commit: false) }
     }
 
-    private struct Palette: Equatable {
+    private struct Palette {
         let theme: PanelTheme
         let start, end, rail, detail: NSColor
 
@@ -32,12 +90,30 @@ struct VolumeSlider: NSViewRepresentable {
     }
 
     private final class Track: NSSliderCell {
+        override func stopTracking(last lastPoint: NSPoint, current stopPoint: NSPoint,
+                                   in controlView: NSView, mouseIsUp flag: Bool) {
+            if !flag { (controlView as? Control)?.cancelDrag() }
+            super.stopTracking(last: lastPoint, current: stopPoint, in: controlView, mouseIsUp: flag)
+        }
+
+        // SwiftUI publishes every volume readback. Rebuild the AppKit
+        // colors and gradients only when the appearance actually changes.
+        var appearance: Appearance?
         var palette = Palette(PanelTheme.glacier.palette(.light), dark: false, muted: false, contrast: .standard) {
             didSet {
                 gradient = palette.start == palette.end ? nil : NSGradient(starting: palette.start, ending: palette.end)
-                cachedPath = nil
+                if palette.theme != oldValue.theme { cachedPath = nil }
             }
         }
+        private static let silver = NSGradient(starting: .white,
+                                                ending: NSColor(srgbRed: 0.82, green: 0.85, blue: 0.90, alpha: 1))
+        private static let shadow: NSShadow = {
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.25)
+            shadow.shadowBlurRadius = 2
+            shadow.shadowOffset = NSSize(width: 0, height: 0.5)
+            return shadow
+        }()
         private lazy var gradient = NSGradient(starting: palette.start, ending: palette.end)
         private var cachedPath: (rect: NSRect, path: NSBezierPath)?
 
@@ -101,11 +177,7 @@ struct VolumeSlider: NSViewRepresentable {
             switch palette.theme {
             case .glacier, .silver:
                 NSGraphicsContext.saveGraphicsState()
-                let shadow = NSShadow()
-                shadow.shadowColor = NSColor.black.withAlphaComponent(0.25)
-                shadow.shadowBlurRadius = 2
-                shadow.shadowOffset = NSSize(width: 0, height: 0.5)
-                shadow.set()
+                Self.shadow.set()
                 NSColor.white.setFill()
                 handle(size, size).fill()
                 NSGraphicsContext.restoreGraphicsState()
@@ -113,8 +185,7 @@ struct VolumeSlider: NSViewRepresentable {
                     palette.end.setFill()
                     handle(size - 6, size - 6).fill()
                 } else {
-                    NSGradient(starting: .white, ending: NSColor(srgbRed: 0.82, green: 0.85, blue: 0.90, alpha: 1))?
-                        .draw(in: handle(size, size), angle: 90)
+                    Self.silver?.draw(in: handle(size, size), angle: 90)
                     NSColor.black.withAlphaComponent(0.28).setStroke()
                     handle(size, size).stroke()
                 }
@@ -147,16 +218,25 @@ struct VolumeSlider: NSViewRepresentable {
         return slider
     }
 
+    private struct Appearance: Equatable {
+        let theme: PanelTheme
+        let dark, muted: Bool
+        let contrast: ColorSchemeContrast
+    }
+
     func updateNSView(_ slider: Control, context: Context) {
         slider.change = change
-        let palette = Palette(colors, dark: scheme == .dark, muted: muted, contrast: contrast)
-        if let cell = slider.cell as? Track, cell.palette != palette {
-            cell.palette = palette
+        let appearance = Appearance(theme: colors.theme, dark: scheme == .dark, muted: muted, contrast: contrast)
+        if let cell = slider.cell as? Track, cell.appearance != appearance {
+            cell.appearance = appearance
+            cell.palette = Palette(colors, dark: appearance.dark, muted: muted, contrast: contrast)
             slider.needsDisplay = true
         }
-        let level = value * 100
-        if slider.floatValue != level { slider.floatValue = level }
-        let label = "\(Int(level.rounded()))%"
-        if slider.accessibilityValueDescription() != label { slider.setAccessibilityValueDescription(label) }
+        slider.display(value, position: position)
+    }
+
+    static func dismantleNSView(_ slider: Control, coordinator: ()) {
+        slider.cancelDrag()
+        slider.change = nil
     }
 }

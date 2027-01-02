@@ -35,16 +35,19 @@ bin="$(swift build --show-bin-path)/RedmiBuds"
 "$bin" --render-panels work/panels
 "$bin" --check-panel-toggle
 "$bin" --check-panel-focus
+"$bin" --check-volume
 "$bin" --check-motion
 "$bin" --check-product
 "$bin" --render-animation work/preview
 ```
 
-- `--render-panels` 在屏幕外导出浅色与深色并排的 `overview.png`，以及两种外观下各 30 种面板状态，含 240 条跨日记录、近 30 分钟的单项曲线、近 1 小时只有一条读数的情况、单项曲线聚焦与高低点、常用音量、暂停提示、电量记录预览、空白及单次读数、混合来源与缺报、分耳及总电量、仅音频连接、同名耳机、扬声器输出、静音和权限状态。所有示例均使用模拟数据。
+- `--render-panels` 在屏幕外导出完整面板 `overview.png` 和精简面板 `compact.png`，以及两种外观下各 39 种面板状态，含 240 条跨日记录、近 30 分钟的单项曲线、近 1 小时只有一条读数的情况、单项曲线聚焦与高低点、一至三档常用音量、暂停提示、电量记录预览、空白及单次读数、混合来源与缺报、分耳及总电量、仅音频连接、同名耳机、扬声器输出、静音和权限状态。所有示例均使用模拟数据。
 - `--check-panel-focus` 从临时菜单栏图标分别打开未连接和已连接面板，检查初始焦点、`⌘,` 打开设置和连接后的 `⌘R` 刷新快捷键，以及 `⌘Y` 打开电量记录、`⌘←` 和 `⌘→` 跳到时段两端、`⌘1` 聚焦、上下方向键定位高低点、`⌘0` 恢复全部曲线、`⌘D` 设置和恢复基准、刷新和返回。切到设置或记录页时还会检查首页控制是否停用，返回首页后是否恢复。开启系统键盘导航时，还会验证首个 Tab 和空格键可进入设置页、页面完整显示，以及 `⌘[` 能返回首页。另会检查同名耳机的选择入口和未连接时的电量设置更新通知。
 - `--check-panel-toggle` 用模拟耳机连续开关面板 10 轮，分别报告首次打开、后 9 轮的开关中位数和间隔 3.3 秒后的重开耗时。计时从菜单栏操作开始，到 AppKit 发送显示或关闭完成通知为止。实际屏幕出帧和硬件响应需另行测量。还会检查间隔约 50 毫秒的 12 次切换、临时菜单栏图标收到的完整点击、快速关闭和切页时取消刷新，以及首页复用、超时释放和休眠清理。
-- [快捷菜单测试](Tests/DiscoveryTests/StatusMenuTests.swift) 检查右键与 Control 点按、缓存电量、暂停时长及恢复入口。`--check-panel-focus` 还会执行原生菜单项，验证直达记录、设置和返回时的监听状态，以及切换到同型号的另一副耳机后旧记录入口失效。
-- [音频输出测试](Tests/DiscoveryTests/HeadphoneAudioTests.swift) 用模拟输出设备检查同名耳机、设备切换、标识复用、音量、常用音量保存与恢复、静音、超时和监听清理。实际耳机能否调音、静音或切换默认输出取决于系统和耳机提供的控制能力，需连接真机验证。
+- [快捷菜单测试](Tests/DiscoveryTests/StatusMenuTests.swift) 检查右键与 Control 点按、精简面板勾选状态、缓存电量、暂停时长及恢复入口。`--check-panel-focus` 用临时偏好检查布局保存，并验证 `⌘K` 改变首页高度、动画中途反向切换、切页后保留布局和展开后恢复尺寸。它还会执行原生菜单项，验证直达记录、设置和返回时的监听状态，以及切换到同型号的另一副耳机后旧记录入口失效。`--check-panel-toggle` 会检查关闭面板后从快捷菜单切换布局，重开时复用的首页是否正确调整尺寸。
+- `--check-volume` 在离屏窗口依次触发 `⌥1` 至 `⌥3`，检查每档只写入一次并保留静音，再以约 1 毫秒的间隔向原生滑杆发送 200 个拖动事件。检查松手时到达 0%、结束后无延迟写入，并报告模拟设备的读写次数。事件合并和系统负载会影响次数，此检查不更改 Mac 音量。
+- [音频输出测试](Tests/DiscoveryTests/HeadphoneAudioTests.swift) 用模拟输出设备检查同名耳机、设备切换、标识复用、旧版音量偏好迁移、三档管理、拖动中断、静音、超时和监听清理。实际耳机能否调音、静音或切换默认输出取决于系统和耳机提供的控制能力，需连接真机验证。
+- `--render-controls` 额外导出 `layout000.png` 到 `layout049.png`，依次收起大图、从 42% 切换至 65%、展开大图，再在收起途中重新展开。检查耳机图与电量行没有重叠，高亮滑过时各档百分比仍可读。
 - `swift run RedmiBuds --render-controls work/control-frames` 使用模拟数据导出噪声模式、设置页和电量记录预览的 290 帧转场动画。预览里连续按十次左方向键，再按 `⌘D`，第 175 帧应显示 11:00 的基准和 30 分钟的对比区间。之后聚焦充电盒，按下、上方向键分别定位到 10:00 的 18% 和 11:30 的 84%，再按 `⌘0` 恢复全部曲线。第 219 至 235 帧在离屏窗口内模拟拖动，第 243 帧应保留 10:15 到 11:15 的比较。
 - `--render` 生成浅色、深色、读取中、重试、权限、其他型号及低电量样例。`--check-motion` 在真实窗口检查入场、退场中途重开时的位移与耳机姿势、小卡与完整卡切换、延迟读数和读取中关闭。另用模拟的「减弱动态效果」检查淡入淡出与窗口释放，不更改系统偏好。`--check-product` 检查 Metal 按需加载、帧提交、自动暂停，以及关闭后窗口和渲染器的释放。`--render-animation` 导出每秒 60 帧的预览序列。
 
@@ -72,6 +75,7 @@ bin="$(swift build --show-bin-path)/RedmiBuds"
 
 ```sh
 cwebp -q 91 -m 6 -sharp_yuv -metadata none work/panels/overview.png -o Docs/Preview.webp
+cwebp -q 91 -m 6 -sharp_yuv -metadata none work/panels/compact.png -o Docs/Compact.webp
 cwebp -q 91 -m 6 -sharp_yuv -metadata none work/panels/volume.png -o Docs/Volume.webp
 ```
 

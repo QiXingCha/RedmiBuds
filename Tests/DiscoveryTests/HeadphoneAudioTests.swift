@@ -123,7 +123,7 @@ final class HeadphoneAudioTests: XCTestCase {
             audio.apply(.volume(0.2), from: frame)
             audio.rememberVolume(from: frame)
         }
-        XCTAssertNil(audio.favoriteVolume)
+        XCTAssertTrue(audio.presets.values.isEmpty)
         XCTAssertEqual(driver.reads, reads)
         XCTAssertTrue(driver.commands.isEmpty)
         audio.show(first, paired: [first])
@@ -339,6 +339,93 @@ final class HeadphoneAudioTests: XCTestCase {
 }
 
 extension HeadphoneAudioTests {
+    @MainActor func testRapidDragOnlySendsFirstAndLastWithinOneInterval() async {
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver)
+        audio.show(first, paired: [first])
+        defer { audio.stop() }
+        let displayed = audio.state
+        let reads = driver.reads
+        let drag = VolumeDrag(interval: 60) { level, gesture in
+            _ = audio.adjustVolume(level, from: displayed, during: gesture)
+        }
+        for step in 0...1000 { drag.move(to: Float(step) / 1000) }
+        XCTAssertEqual(driver.commands, [.volume(0)])
+        drag.finish(commit: true)
+        drag.finish(commit: true)
+        drag.move(to: 0.2)
+        XCTAssertEqual(driver.commands, [.volume(0), .volume(1)])
+        XCTAssertEqual(driver.reads - reads, 4)
+        XCTAssertEqual(audio.state.volume, 1)
+    }
+
+    @MainActor func testPausingMidDragDeliversLatestPositionOnce() async {
+        let settled = expectation(description: "拖动暂停时送出最新值")
+        var levels = [Float]()
+        let drag = VolumeDrag { value, _ in
+            levels.append(value)
+            if value == 0.3 { settled.fulfill() }
+        }
+        drag.move(to: 0.1)
+        drag.move(to: 0.2)
+        drag.move(to: 0.3)
+        XCTAssertEqual(levels, [0.1])
+        await fulfillment(of: [settled], timeout: 3)
+        drag.finish(commit: true)
+        XCTAssertEqual(levels, [0.1, 0.3])
+    }
+
+    @MainActor func testCancelledRepeatedOrReversedDragDoesNotReplayTheTail() async {
+        for cancel in [true, false] {
+            var levels = [Float]()
+            let drag = VolumeDrag(interval: 60) { value, _ in levels.append(value) }
+            drag.move(to: .nan)
+            drag.move(to: 0.6)
+            drag.move(to: 0.9)
+            if !cancel { drag.move(to: 0.6) }
+            drag.finish(commit: !cancel)
+            drag.finish(commit: true)
+            XCTAssertEqual(levels, [0.6])
+        }
+    }
+
+    @MainActor func testPendingDragCannotSurviveOutputChangeSuspensionOrWriteFailure() async {
+        enum Interruption: CaseIterable { case speakers, suspend, silentChange, writeFailure, preset }
+        for interruption in Interruption.allCases {
+            let driver = SimulatedAudio()
+            let audio = HeadphoneAudio(hardware: driver)
+            audio.show(first, paired: [first])
+            defer { audio.stop() }
+            let displayed = audio.state
+            audio.rememberVolume(from: displayed)
+            let drag = VolumeDrag(interval: 60) { level, gesture in
+                _ = audio.adjustVolume(level, from: displayed, during: gesture)
+            }
+            driver.fail = interruption == .writeFailure
+            drag.move(to: 0.15)
+            drag.move(to: 0.9)
+            switch interruption {
+            case .speakers:
+                driver.current = 99
+                driver.changed?(true)
+                driver.current = buds.id
+                driver.changed?(true)
+            case .suspend:
+                audio.suspend()
+                audio.show(first, paired: [first])
+            case .silentChange:
+                driver.current = 99
+            case .writeFailure:
+                driver.fail = false
+            case .preset:
+                audio.restoreVolume(0.42, from: audio.state)
+            }
+            drag.finish(commit: true)
+            let expected: [OutputChange] = interruption == .preset ? [.volume(0.15), .volume(0.42)] : [.volume(0.15)]
+            XCTAssertEqual(driver.commands, expected, "\(interruption)")
+        }
+    }
+
     @MainActor func testPropertyBurstsCoalesceAndDeviceDiscoveryWins() async {
         var events = [Bool]()
         let changes = OutputNotifications { events.append($0) }
@@ -384,28 +471,28 @@ extension HeadphoneAudioTests {
         let driver = SimulatedAudio()
         let audio = HeadphoneAudio(hardware: driver, preferences: defaults)
         audio.show(first, paired: [first])
-        XCTAssertNil(audio.favoriteVolume)
+        XCTAssertTrue(audio.presets.values.isEmpty)
         audio.rememberVolume(from: audio.state)
-        XCTAssertEqual(audio.favoriteVolume, 0.42)
+        XCTAssertEqual(audio.presets.values, [0.42])
         audio.stop()
 
         driver.muted = true
         driver.level = 0.1
         let reopened = HeadphoneAudio(hardware: driver, preferences: defaults)
         reopened.show(first, paired: [first])
-        XCTAssertEqual(reopened.favoriteVolume, 0.42)
+        XCTAssertEqual(reopened.presets.values, [0.42])
         XCTAssertTrue(driver.commands.isEmpty)
-        reopened.restoreVolume(from: reopened.state)
-        reopened.restoreVolume(from: reopened.state)
+        reopened.restoreVolume(0.42, from: reopened.state)
+        reopened.restoreVolume(0.42, from: reopened.state)
         XCTAssertEqual(driver.commands, [.volume(0.42)])
         XCTAssertEqual(reopened.state.muted, true)
         driver.level = 0
         driver.changed?(false)
-        reopened.rememberVolume(from: reopened.state)
-        XCTAssertEqual(HeadphoneAudio(hardware: driver, preferences: defaults).favoriteVolume, 0)
-        reopened.forgetVolume()
-        reopened.restoreVolume(from: reopened.state)
-        XCTAssertNil(HeadphoneAudio(hardware: driver, preferences: defaults).favoriteVolume)
+        reopened.rememberVolume(from: reopened.state, replacing: 0.42)
+        XCTAssertEqual(HeadphoneAudio(hardware: driver, preferences: defaults).presets.values, [0])
+        reopened.forgetVolume(0)
+        reopened.restoreVolume(0.42, from: reopened.state)
+        XCTAssertTrue(HeadphoneAudio(hardware: driver, preferences: defaults).presets.values.isEmpty)
         XCTAssertEqual(driver.commands, [.volume(0.42)])
         reopened.stop()
     }
@@ -418,18 +505,77 @@ extension HeadphoneAudioTests {
         driver.level = 0.2
         driver.changed?(false)
         audio.rememberVolume(from: previous)
-        XCTAssertNil(audio.favoriteVolume)
+        XCTAssertTrue(audio.presets.values.isEmpty)
         audio.rememberVolume(from: audio.state)
         driver.level = 0.5
         driver.changed?(false)
         let displayed = audio.state
         driver.current = 99
-        audio.restoreVolume(from: displayed)
+        audio.restoreVolume(0.2, from: displayed)
         XCTAssertFalse(audio.state.isCurrent)
         audio.rememberVolume(from: displayed)
-        XCTAssertEqual(audio.favoriteVolume, 0.2)
+        XCTAssertEqual(audio.presets.values, [0.2])
         audio.stop()
-        audio.restoreVolume(from: displayed)
+        audio.restoreVolume(0.2, from: displayed)
         XCTAssertTrue(driver.commands.isEmpty)
+    }
+
+    @MainActor func testPresetMigrationEditsAndRestoresPreserveHardwareSteps() async throws {
+        let suite = "RedmiBudsTests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let legacy: Float = 0.4375
+        defaults.set(legacy, forKey: "favoriteHeadphoneVolume")
+        let driver = SimulatedAudio()
+        let audio = HeadphoneAudio(hardware: driver, preferences: defaults)
+        audio.show(first, paired: [first])
+        defer { audio.stop() }
+        XCTAssertEqual(audio.presets.values, [legacy])
+        func remember(_ value: Float, replacing old: Float? = nil) {
+            driver.level = value
+            driver.changed?(false)
+            audio.rememberVolume(from: audio.state, replacing: old)
+        }
+        remember(0.44) // Same label, do not lose precision.
+        XCTAssertEqual(audio.presets.values, [legacy])
+        remember(1)
+        remember(0)
+        XCTAssertNil(defaults.object(forKey: "favoriteHeadphoneVolume"))
+        XCTAssertEqual(VolumePresets(preferences: defaults).values, [0, legacy, 1])
+        remember(0.25)
+        remember(0.25, replacing: 0.75) // A stale menu item.
+        remember(0.44, replacing: 1) // A duplicate must not delete another slot.
+        XCTAssertEqual(audio.presets.values, [0, legacy, 1])
+        remember(0.25, replacing: 1)
+        XCTAssertEqual(VolumePresets(preferences: defaults).values, [0, 0.25, legacy])
+        audio.forgetVolume(0.25)
+        audio.restoreVolume(0.25, from: audio.state)
+        audio.restoreVolume(0.44, from: audio.state)
+        XCTAssertTrue(driver.commands.isEmpty)
+        driver.muted = true
+        driver.changed?(false)
+        audio.restoreVolume(legacy, from: audio.state)
+        XCTAssertEqual(driver.commands, [.volume(legacy)])
+        XCTAssertEqual(audio.state.muted, true)
+        XCTAssertEqual(VolumePresets(preferences: defaults).values, [0, legacy])
+    }
+
+    func testPresetsSanitizeStoredLevelsAndRejectInvalidEdits() {
+        let presets = VolumePresets([.nan, 0.85, -.infinity, 0.854, 2, -1, 0, 0.3, 1])
+        XCTAssertEqual(presets.values, [0, 0.3, 0.85])
+        for invalid: Float in [.nan, .infinity, -0.1, 1.01] {
+            XCTAssertEqual(presets.adding(invalid, replacing: 0.85), presets)
+        }
+        XCTAssertEqual(presets.removing(0.854), presets)
+    }
+
+    func testPreferencesAcceptNumbersButNeverInterpretFlagsAsVolume() throws {
+        let suite = "RedmiBudsTests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "favoriteHeadphoneVolume")
+        XCTAssertEqual(VolumePresets(preferences: defaults).values, [])
+        defaults.set([false, 0.38, 2, "0.85", true, 0.25] as [Any], forKey: "headphoneVolumePresets")
+        XCTAssertEqual(VolumePresets(preferences: defaults).values, [0.25, 0.38])
     }
 }

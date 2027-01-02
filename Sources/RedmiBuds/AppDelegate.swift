@@ -11,7 +11,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private let radio = Discovery()
     private let classic = Connection()
     private let battery = BatterySession()
-    private let audio = HeadphoneAudio(preferences: .standard)
+    private let audio: HeadphoneAudio
+    private let preferences: UserDefaults?
+    private static let compactKey = "compactDashboard"
+    @Published private var compact: Bool
     private let prompts = ConnectionPrompts()
     private var presence = Presence()
     private var status: NSStatusItem!
@@ -43,6 +46,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
     private var paused: Bool { suspension.paused }
     private var firstBoot = false
     private let trace = CommandLine.arguments.contains("--diagnose")
+
+    // Offline checks and renderers never use the live app's layout or
+    // volume preferences.
+    init(preferences: UserDefaults? = nil) {
+        self.preferences = preferences
+        compact = preferences?.bool(forKey: Self.compactKey) ?? false
+        audio = HeadphoneAudio(preferences: preferences)
+        super.init()
+    }
+
+    private func setCompact(_ value: Bool) {
+        guard compact != value else { return }
+        compact = value
+        preferences?.set(value, forKey: Self.compactKey)
+    }
+
     private func note(_ message: @autoclosure () -> String) {
         guard trace else { return }
         // Opt-in local test output. Never log radio payloads or device identifiers.
@@ -590,7 +609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         return StatusMenu(heading: productName + " · " + detail,
                           levels: presence.connected ? battery.levels : nil,
                           historyTarget: historyTarget, learning: radio.isLearning,
-                          deadline: prompts.paused ? prompts.deadline : nil)
+                          deadline: prompts.paused ? prompts.deadline : nil, compact: compact)
     }
 
     private func perform(_ command: StatusMenu.Command) {
@@ -598,6 +617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         switch command {
         case .status: showCurrent()
         case .history(let target): showPanel(.history(target))
+        case .compact(let enabled): setCompact(enabled)
         case .pause(let duration): prompts.setPause(until: duration.deadline())
         case .resume: prompts.setPause(until: nil)
         case .settings: showPanel(.settings)
@@ -660,6 +680,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
             // A second click in that interval can close the same panel twice.
             panel.animates = false
             panel.contentViewController = NSHostingController(rootView: LiveControls(app: self))
+        }
+        // Otherwise AppKit starts at 250 × 250. Resolve pending SwiftUI
+        // changes too, including a mode switch while the panel was cached.
+        if let view = panel.contentViewController?.view {
+            view.layoutSubtreeIfNeeded()
+            panel.contentSize = view.fittingSize
         }
         let event = NSApp.currentEvent?.type
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -764,9 +790,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                         }.transition(transition(.trailing))
                     }
                 }
-                // On an 8 Pro keep the toolbar and footer in place when
-                // switching pages. Shorter layouts can size to their content.
-                .frame(minHeight: connected && battery.supportsNoise ? 436 : nil, alignment: .top)
+                // The full 8 Pro dashboard keeps the toolbar and footer in
+                // place across pages. Shorter layouts size to their content.
+                .frame(minHeight: connected && battery.supportsNoise && !app.compact ? 436 : nil, alignment: .top)
                 .clipped()
                 Divider().padding(.top, 14).padding(.horizontal, 4)
                 HStack {
@@ -791,7 +817,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                     .overlay { PromptMenu(deadline: app.prompts.deadline, change: app.prompts.setPause) }
             }
             .padding(.horizontal, 16).padding(.top, 16)
-            .frame(width: 356).background(PanelBackground(dashboard: app.page == .dashboard)).clipped()
+            .frame(width: 356)
+            .background(PanelBackground(dashboard: app.page == .dashboard, compact: app.compact))
+            .clipped()
             .tint(tint)
             .environment(\.panelPalette, theme.palette(scheme))
         }
@@ -835,29 +863,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
             }
         }
 
-        private var header: some View {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(app.productName).font(.system(size: 19, weight: .bold))
-                        .tracking(-0.4).lineLimit(1).minimumScaleFactor(0.8)
-                    HStack(spacing: 6) {
-                        if connected, ready, !learning, app.warning != nil {
-                            Image(systemName: "battery.25percent").foregroundStyle(scheme.panelWarning)
-                                .accessibilityHidden(true)
-                        } else {
-                            Circle().fill(connected ? scheme.panelGreen : (ready ? Color.secondary : .orange))
-                                .frame(width: 7, height: 7).accessibilityHidden(true)
-                        }
-                        Text(subtitle).font(.system(size: 12, weight: .medium))
-                            .lineLimit(1).minimumScaleFactor(0.85)
-                            .foregroundStyle(Color.panelSecondary).help(subtitle)
+        private var deviceLabel: some View {
+            let detail = subtitle
+            return VStack(alignment: .leading, spacing: 4) {
+                Text(app.productName).font(.system(size: 19, weight: .bold))
+                    .tracking(-0.4).lineLimit(1).minimumScaleFactor(0.76)
+                HStack(spacing: 5) {
+                    if connected, ready, !learning, app.warning != nil {
+                        Image(systemName: "battery.25percent").foregroundStyle(scheme.panelWarning)
+                            .accessibilityHidden(true)
+                    } else {
+                        Circle().fill(connected ? scheme.panelGreen : (ready ? Color.secondary : .orange))
+                            .frame(width: 7, height: 7).accessibilityHidden(true)
+                    }
+                    Text(detail).font(.system(size: 12, weight: .medium))
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                        .foregroundStyle(Color.panelSecondary)
+                    if app.compact && !learning {
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Color.panelSecondary).accessibilityHidden(true)
                     }
                 }
+            }
+            .frame(height: 44).contentShape(Rectangle())
+            .help(app.compact && !learning ? detail + "，点按展开连接卡片" : detail)
+        }
+
+        private var header: some View {
+            HStack(spacing: 5) {
+                if app.compact && !learning {
+                    Button { leave(app.showCurrent) } label: { deviceLabel }
+                        .buttonStyle(ReadingStyle())
+                        .accessibilityHint("展开连接卡片")
+                        .transition(.identity)
+                } else {
+                    deviceLabel.transition(.identity)
+                }
                 Spacer(minLength: 0)
-                HStack(spacing: 3) {
-                    // Keep Settings first in the keyboard navigation order.
+                HStack(spacing: 1) {
                     PanelIcon(label: "设置", symbol: "gearshape") { navigate(to: .settings) }
                         .keyboardShortcut(",", modifiers: .command)
+                    PanelIcon(label: app.compact ? "展开完整面板" : "切换到精简面板",
+                              symbol: app.compact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left") {
+                        withAnimation(reduced ? nil : .easeOut(duration: 0.22)) {
+                            app.setCompact(!app.compact)
+                        }
+                    }.keyboardShortcut("k", modifiers: .command)
+                        .help(app.compact ? "展开完整面板（⌘K）" : "切换到精简面板（⌘K）")
                     if canRefresh {
                         PanelIcon(label: "电量记录", symbol: "chart.xyaxis.line") { navigate(to: .history(nil)) }
                             .keyboardShortcut("y", modifiers: .command)
@@ -870,13 +922,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         private var dashboard: some View {
             VStack(spacing: 0) {
                 header
-                PanelProduct(model: app.selected?.model, mode: battery.noise, connected: connected) {
-                    leave(app.showCurrent)
-                }.disabled(learning)
+                if !app.compact {
+                    PanelProduct(model: app.selected?.model, mode: battery.noise, connected: connected) {
+                        leave(app.showCurrent)
+                    }.disabled(learning)
+                        // Match the shrinking gap above the readings, so the
+                        // case never passes through a gauge during a reversal.
+                        .transition(reduced ? .identity : .scale(scale: 0, anchor: .top).combined(with: .opacity))
+                }
                 if connected {
-                    batteryRow.padding(.top, 4).padding(.bottom, 14)
+                    batteryRow.padding(.top, app.compact ? 12 : 4).padding(.bottom, 14)
                     Divider().padding(.horizontal, 4)
-                    VStack(spacing: 18) {
+                    VStack(spacing: app.compact ? 14 : 18) {
                         if battery.supportsNoise {
                             NoiseControls(mode: battery.noise, pending: battery.requested, busy: battery.noiseBusy,
                                           error: battery.noiseError,
@@ -888,7 +945,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                         }
                         OutputControls(audio: app.audio, checking: app.checkingOutput) { leave(app.openSound) }
                     }
-                    .padding(.top, 16).padding(.horizontal, 4)
+                    .padding(.top, app.compact ? 12 : 16).padding(.horizontal, 4)
                 } else {
                     pairing
                 }
@@ -1024,9 +1081,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
 }
 
 #if DEBUG
+private extension View {
+    func panelPreviewBackdrop() -> some View {
+        padding(30)
+            .background(LinearGradient(colors: [Color(red: 0.84, green: 0.91, blue: 0.93),
+                                                 Color(red: 0.55, green: 0.69, blue: 0.74)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+    }
+}
+
 extension AppDelegate {
     /// Offline fixtures use an unregistered address and no service/client.
-    private func samplePanel(_ name: String, includePairing: Bool = true) {
+    private func samplePanel(_ scene: String, includePairing: Bool = true) {
+        compact = scene.hasPrefix("compact-")
+        let name = compact ? String(scene.dropFirst("compact-".count)) : scene
         let other = name == "other"
         let model = other ? BudsModel.identify("Xiaomi Buds 5 Pro Wi-Fi")! : .redmi8Pro
         let address = "02-01-02-03-04-05"
@@ -1085,9 +1153,17 @@ extension AppDelegate {
         } else if name == "unavailable" {
             audio.simulate(OutputState())
         } else {
-            let volume: Float = name == "charging" ? 1 : (name == "single" ? 0 : 0.42)
-            audio.simulate(OutputState(device: device, currentID: device.id, volume: volume, muted: name == "off"),
-                           favorite: name == "off" ? 1 : (name == "low" ? 0.35 : nil))
+            let volume: Float = ["charging", "muted-presets"].contains(name) ? 1 : (name == "single" ? 0 : 0.42)
+            let presets: [Float]
+            switch name {
+            case "off": presets = compact ? [0.20, 0.55] : [1]
+            case "low": presets = [0.35]
+            case "presets": presets = [0.18, 0.42, 0.65]
+            case "muted-presets": presets = [0, 0.55, 1]
+            default: presets = []
+            }
+            audio.simulate(OutputState(device: device, currentID: device.id, volume: volume,
+                                       muted: name == "off" || name == "muted-presets"), presets: presets)
         }
     }
 
@@ -1135,21 +1211,23 @@ extension AppDelegate {
     func renderPanels(at folder: URL) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let darkPanel = AppDelegate()
-        samplePanel("connected")
-        darkPanel.samplePanel("low")
-        let pair = HStack(spacing: 26) {
-            Controls(app: self).previewSurface(.light)
-            Controls(app: darkPanel).previewSurface(.dark)
+        for compact in [false, true] {
+            samplePanel(compact ? "compact-presets" : "connected")
+            darkPanel.samplePanel(compact ? "compact-off" : "low")
+            let pair = HStack(spacing: 26) {
+                Controls(app: self).previewSurface(.light)
+                Controls(app: darkPanel, theme: .constant(compact ? .violet : .glacier)).previewSurface(.dark)
+            }
+            .panelPreviewBackdrop()
+            try withPanelPreview(pair, dark: false) { view in
+                try savePanelFrame(view, to: folder.appendingPathComponent(compact ? "compact.png" : "overview.png"))
+            }
         }
-        .padding(30)
-        .background(LinearGradient(colors: [Color(red: 0.84, green: 0.91, blue: 0.93),
-                                             Color(red: 0.55, green: 0.69, blue: 0.74)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing))
-        try withPanelPreview(pair, dark: false) { view in
-            try savePanelFrame(view, to: folder.appendingPathComponent("overview.png"))
-        }
+        samplePanel("presets")
         try renderThemes(at: folder)
-        for name in ["connected", "history", "history-mixed", "history-focus", "history-dense", "history-recent",
+        for name in ["connected", "compact-presets", "muted-presets", "compact-low", "compact-other", "compact-idle",
+                     "compact-off", "compact-nearby", "compact-audio-permission", "compact-choose",
+                     "history", "history-mixed", "history-focus", "history-dense", "history-recent",
                      "history-gap", "history-one", "history-empty", "history-preview", "snoozed",
                      "transparent", "off", "speaker", "unavailable", "low", "charging",
                      "case", "single", "other", "error", "settings", "idle", "nearby", "unpaired", "permission",
@@ -1198,6 +1276,11 @@ extension AppDelegate {
         precondition(prompts.paused && panel == nil)
         perform(choose("立即恢复提示", in: statusMenu()))
         precondition(!prompts.paused && battery.watch.history.samples.count == count)
+        for enabled in [true, false] {
+            perform(choose("精简面板", in: statusMenu()))
+            precondition(compact == enabled && panel == nil && !battery.controlsVisible)
+            precondition(AppDelegate(preferences: preferences).compact == enabled)
+        }
         let history = choose("电量记录", in: statusMenu())
         let original = selected
         selected = Headset(.redmi8Pro, address: "02-01-02-03-04-06")
@@ -1251,6 +1334,26 @@ extension AppDelegate {
             guard let window = controller?.view.window, window.firstResponder === window else { exit(15) }
             togglePanel()
             precondition(panel == nil && recentDashboard === cached && dashboardRefresh == nil)
+            // A secondary click closes the popover before changing its mode.
+            // The cached controller must be ready at the new size on reopen.
+            togglePanel()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            guard let content = controller?.view else { exit(16) }
+            let full = content.bounds.size
+            togglePanel()
+            perform(.compact(true))
+            togglePanel()
+            let opened = content.bounds.size
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            guard panel === cached, compact, opened == content.bounds.size, opened.width == full.width,
+                  content.bounds.height < full.height - 120,
+                  content.bounds.height >= content.fittingSize.height - 1 else {
+                print("重开缓存首页时精简面板尺寸异常", full, opened, content.bounds.size)
+                exit(16)
+            }
+            togglePanel()
+            perform(.compact(false))
+            print("关闭后从快捷菜单切换布局，重开时精简面板尺寸正确")
         }
         let deadline = Date(timeIntervalSinceNow: 5)
         while (cached != nil || controller != nil), Date() < deadline {
@@ -1322,6 +1425,34 @@ extension AppDelegate {
             if page == .settings {
                 guard shortcut("[", 33), page == .dashboard else { print("快捷键未返回面板"); exit(5) }
             }
+            // The hosting controller handles subsequent size changes.
+            // Measure the displayed view, not the initial popover size.
+            guard let content = panel.contentViewController?.view else { exit(16) }
+            let initial = content.bounds.size
+            let controls = battery.controlsVisible
+            let count = battery.watch.history.samples.count
+            guard shortcut("k", 40), compact, content.bounds.width == initial.width,
+                  content.bounds.height < initial.height - 120,
+                  content.bounds.height >= content.fittingSize.height - 1,
+                  controls == battery.controlsVisible, count == battery.watch.history.samples.count else {
+                print("精简布局尺寸或监听状态不正确", initial, content.bounds.size, content.fittingSize)
+                exit(16)
+            }
+            print(example, "完整与精简面板尺寸", initial, content.bounds.size)
+            let collapsed = content.bounds.size
+            guard sendKey("k", 40, to: window) else { exit(16) }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.06))
+            guard shortcut("k", 40), compact, content.bounds.size == collapsed,
+                  controls == battery.controlsVisible, count == battery.watch.history.samples.count else {
+                print("展开途中收起后未恢复精简布局", collapsed, content.bounds.size)
+                exit(16)
+            }
+            guard shortcut(",", 43), page == .settings, !battery.controlsVisible,
+                  shortcut("[", 33), page == .dashboard, compact,
+                  shortcut("k", 40), !compact, content.bounds.size == initial else {
+                print("切页未保留精简布局或展开后未恢复原尺寸", initial, content.bounds.size)
+                exit(16)
+            }
             if example == "connected" {
                 guard shortcut("r", 15) else { print("刷新快捷键未生效"); exit(6) }
                 battery.simulateHistory()
@@ -1385,6 +1516,7 @@ extension AppDelegate {
     /// Render the actual SwiftUI controls without starting discovery or opening a radio channel.
     func renderControls(at folder: URL) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try renderLayoutChanges(at: folder)
         samplePanel("connected")
         battery.onNoiseChange = { [weak self] in self?.objectWillChange.send() }
         battery.simulateMode(.off)
@@ -1412,6 +1544,32 @@ extension AppDelegate {
                 let next = Date(timeIntervalSinceNow: 1.0 / 25)
                 try autoreleasepool {
                     try savePanelFrame(view, to: folder.appendingPathComponent(String(format: "control%03d.png", i)))
+                }
+                RunLoop.main.run(until: next)
+            }
+        }
+    }
+
+    private func renderLayoutChanges(at folder: URL) throws {
+        samplePanel("presets")
+        let view = Controls(app: self).fixedSize(horizontal: false, vertical: true)
+            .previewSurface(.light)
+            .frame(height: 511, alignment: .top).panelPreviewBackdrop()
+        try withPanelPreview(view, dark: false) { host in
+            for i in 0..<50 {
+                if [4, 26, 37, 40].contains(i), let window = host.window {
+                    _ = sendKey("k", 40, to: window)
+                }
+                if i == 15 {
+                    var next = audio.state
+                    next.volume = 0.65
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        audio.simulate(next, presets: audio.presets.values)
+                    }
+                }
+                let next = Date(timeIntervalSinceNow: 1.0 / 30)
+                try autoreleasepool {
+                    try savePanelFrame(host, to: folder.appendingPathComponent(String(format: "layout%03d.png", i)))
                 }
                 RunLoop.main.run(until: next)
             }

@@ -6,7 +6,7 @@ enum LaunchCommand: Equatable {
     #if DEBUG
     enum Check: String {
         case focus = "--check-panel-focus", toggle = "--check-panel-toggle"
-        case motion = "--check-motion", product = "--check-product"
+        case motion = "--check-motion", product = "--check-product", volume = "--check-volume"
     }
     enum Scene: String {
         case cards = "--render", panels = "--render-panels"
@@ -46,7 +46,7 @@ enum LaunchCommand: Equatable {
         #if DEBUG
         return common + "\n" + """
         RedmiBuds --render / --render-panels / --render-controls / --render-animation  输出目录
-        RedmiBuds --check-panel-focus / --check-panel-toggle / --check-motion / --check-product
+        RedmiBuds --check-panel-focus / --check-panel-toggle / --check-motion / --check-product / --check-volume
         每次选择一个调试命令，离线运行。
         """
         #else
