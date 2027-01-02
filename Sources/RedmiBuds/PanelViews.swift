@@ -1,44 +1,81 @@
 import SwiftUI
 import BudsCore
 
-/// The popover keeps the system material. A light wash of glacier blue behind
-/// the product fades out before the controls, in either system appearance.
+/// Keep the icy reflection behind the silver case, clear of the controls.
 struct PanelBackground: View {
+    let dashboard: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.panelPalette) private var palette
     @Environment(\.accessibilityReduceTransparency) private var solid
 
     var body: some View {
         let dark = scheme == .dark
-        let base = dark ? Color(red: 0.105, green: 0.12, blue: 0.14)
-                        : Color(red: 0.945, green: 0.96, blue: 0.97)
-        ZStack {
-            base.opacity(solid ? 1 : 0.85)
-            RadialGradient(colors: [Color(red: 0.30, green: 0.76, blue: 0.87).opacity(dark ? 0.23 : 0.24), .clear],
-                           center: UnitPoint(x: 0.52, y: 0.20), startRadius: 12, endRadius: 232)
-            LinearGradient(colors: [.white.opacity(dark ? 0.02 : 0.42), .clear],
-                           startPoint: .topLeading, endPoint: .center)
+        ZStack(alignment: .top) {
+            if dashboard && !dark {
+                Color.white
+            } else {
+                palette.base.opacity(solid ? 1 : 0.96)
+            }
+            if dashboard {
+                // Anchor the light to the product even when controls appear or disappear.
+                LinearGradient(colors: [palette.base, palette.base.opacity(0.8), .clear],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 280)
+                RadialGradient(colors: [palette.glow.opacity(dark ? 0.30 : 0.48), .clear],
+                               center: .center, startRadius: 8, endRadius: 142)
+                    .frame(height: 270)
+            }
         }.allowsHitTesting(false)
     }
 }
 
+extension ColorScheme {
+    var panelWarning: Color {
+        self == .dark ? Color(red: 1, green: 0.71, blue: 0.39)
+                      : Color(red: 0.65, green: 0.28, blue: 0.02)
+    }
+
+    var panelGreen: Color {
+        self == .dark ? Color(red: 0.29, green: 0.86, blue: 0.65)
+                      : Color(red: 0, green: 0.53, blue: 0.38)
+    }
+}
+
 extension Color {
-    static let panelAccent = Color(red: 0.015, green: 0.45, blue: 0.52)
-    static let panelMint = Color(red: 0.32, green: 0.85, blue: 0.88)
-    static let panelSecondary = Color.primary.opacity(0.69)
+    static let panelSecondary = Color.primary.opacity(0.74)
 }
 
 struct PanelActionStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.panelPalette) private var palette
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(scheme == .dark ? Color.black : .white)
-            .padding(.horizontal, 18).frame(minWidth: 168, minHeight: 35)
-            .background(scheme == .dark ? Color.panelMint : .panelAccent, in: Capsule())
-            .contentShape(Capsule())
+            .padding(.horizontal, 18).frame(maxWidth: .infinity, minHeight: 40)
+            .background(palette.accent, in: RoundedRectangle(cornerRadius: 11))
+            .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.75 : (enabled ? 1 : 0.5))
+    }
+}
+
+struct PanelSecondaryStyle: ButtonStyle {
+    @Environment(\.panelPalette) private var palette
+    @Environment(\.isEnabled) private var enabled
+    @State private var hover = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(palette.accent)
+            .padding(.horizontal, 9).frame(height: 26).fixedSize()
+            .background(palette.accent.opacity(configuration.isPressed ? 0.20 : (hover ? 0.13 : 0.08)),
+                        in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.5)
+            .onHover { hover = $0 }
     }
 }
 
@@ -47,10 +84,10 @@ private struct PanelGroup: ViewModifier {
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         content
-            .background(shape.fill(.white.opacity(scheme == .dark ? 0.075 : 0.86)))
-            .overlay(shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.42 : 0.055),
+            .background(shape.fill(.white.opacity(scheme == .dark ? 0.055 : 1)))
+            .overlay(shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.42 : 0.065),
                                         lineWidth: 1).allowsHitTesting(false))
     }
 }
@@ -65,7 +102,6 @@ struct PanelIcon: View {
     var busy = false
     var action: () -> Void
     @State private var hover = false
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
@@ -77,12 +113,11 @@ struct PanelIcon: View {
                     Image(systemName: symbol).font(.system(size: 15, weight: .medium))
                 }
             }
-            .frame(width: 31, height: 31)
-            .background(.white.opacity((scheme == .dark ? 0.095 : 0.60) + (hover ? 0.25 : 0)), in: Circle())
-            .overlay(Circle().strokeBorder(.primary.opacity(0.07)))
-            .contentShape(Circle())
+            .frame(width: 32, height: 32)
+            .foregroundStyle(Color.primary.opacity(hover ? 1 : 0.8))
+            .background(.primary.opacity(hover ? 0.09 : 0), in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
         }.buttonStyle(.plain)
-            .scaleEffect(hover && !reduced ? 1.055 : 1)
             .animation(reduced ? nil : .easeOut(duration: 0.14), value: hover)
             .onHover { hover = $0 }
             .help(label).accessibilityLabel(label)
@@ -99,8 +134,8 @@ struct PanelProduct: View {
     @State private var hover = false
 
     var body: some View {
-        let side: CGFloat = connected ? 150 : 178
-        let height: CGFloat = connected ? 128 : 145
+        let side: CGFloat = connected ? 158 : 178
+        let height: CGFloat = connected ? 150 : 170
         ZStack {
             if model == .redmi8Pro {
                 SoundField(mode: mode)
@@ -109,14 +144,14 @@ struct PanelProduct: View {
                 Group {
                     if model == .redmi8Pro || model == nil {
                         Image(nsImage: Artwork.product).resizable().interpolation(.high).scaledToFit()
-                            .shadow(color: .black.opacity(scheme == .dark ? 0.27 : 0.13), radius: 7, y: 6)
+                            .shadow(color: .black.opacity(scheme == .dark ? 0.26 : 0.10), radius: 6, y: 5)
                     } else {
                         BudsEmblem(connected: connected).padding(12)
                     }
                 }.frame(width: side, height: side)
                     // The render has transparent margins. Do not let those
                     // extend the focus rect into the toolbar or battery row.
-                    .frame(width: height - 6, height: height - 6)
+                    .frame(width: height - 14, height: height - 14)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain).accessibilityLabel("显示耳机状态").help("展开连接卡片")
@@ -129,12 +164,14 @@ struct PanelProduct: View {
 }
 
 struct ReadingStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var hover = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(.primary.opacity(hover ? 0.055 : 0), in: RoundedRectangle(cornerRadius: 11))
+            .background(.primary.opacity(hover && enabled ? 0.065 : 0), in: RoundedRectangle(cornerRadius: 9))
+            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.45)
             .onHover { hover = $0 }
             .scaleEffect(configuration.isPressed && !reduced ? 0.96 : 1)
             .animation(reduced ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
@@ -146,6 +183,7 @@ struct BatteryStrip: View {
     let levels: Levels
     var openHistory: ((BatteryHistory.Part) -> Void)?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.panelPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
@@ -153,29 +191,22 @@ struct BatteryStrip: View {
             if levels.combined != nil {
                 gauge(.combined, "headphones")
                 if levels.caseLevel != nil {
-                    separator
                     gauge(.box, "airpods.chargingcase")
                 }
             } else {
                 gauge(.left, "airpodpro.left")
-                separator
                 gauge(.right, "airpodpro.right")
-                separator
                 gauge(.box, "airpods.chargingcase")
             }
         }.frame(height: 52)
     }
 
-    private var separator: some View {
-        Rectangle().fill(.primary.opacity(0.10)).frame(width: 1, height: 28)
-    }
-
     private func tint(_ cell: Cell?) -> Color {
         guard let cell else { return .secondary }
-        if cell.charging { return scheme == .dark ? .green : Color(red: 0.04, green: 0.63, blue: 0.32) }
+        if cell.charging { return scheme.panelGreen }
         if cell.percent <= 10 { return .red }
         if cell.percent <= 20 { return .orange }
-        return scheme == .dark ? .panelMint : Color(red: 0.015, green: 0.57, blue: 0.62)
+        return palette.accent
     }
 
     @ViewBuilder private func gauge(_ part: BatteryHistory.Part, _ symbol: String) -> some View {
@@ -185,25 +216,25 @@ struct BatteryStrip: View {
         let charging = cell?.charging == true
         let description = title + (cell == nil ? "暂无电量数据" : "电量 " + value + (charging ? "，正在充电" : ""))
         let fill = CGFloat(cell?.percent ?? 0) / 100
-        let content = HStack(spacing: 8) {
+        let content = HStack(spacing: 9) {
             ZStack {
-                Circle().stroke(.primary.opacity(0.10), lineWidth: 3)
+                Circle().stroke(.primary.opacity(scheme == .dark ? 0.16 : 0.10), lineWidth: 3.5)
                 Circle().trim(from: 0, to: fill)
-                    .stroke(tint(cell), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .stroke(tint(cell), style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .animation(reduced ? nil : .easeInOut(duration: 0.28), value: cell)
                 Image(systemName: charging ? "bolt.fill" : symbol)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(charging ? tint(cell) : Color.primary.opacity(cell == nil ? 0.35 : 0.78))
-            }.frame(width: 29, height: 29)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(charging ? tint(cell) : Color.primary.opacity(cell == nil ? 0.48 : 0.82))
+            }.frame(width: 34, height: 34)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Color.panelSecondary)
-                Text(value).font(.system(size: 17, weight: .semibold, design: .rounded))
+                Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(Color.panelSecondary)
+                Text(value).font(.system(size: 19, weight: .semibold, design: .rounded))
                     .monospacedDigit().lineLimit(1).minimumScaleFactor(0.88)
-                    .foregroundStyle(cell == nil ? Color.secondary : .primary)
+                    .foregroundStyle(cell == nil ? Color.panelSecondary : .primary)
                     .contentTransition(.numericText(countsDown: true))
                     .animation(reduced ? nil : .easeOut(duration: 0.22), value: value)
-            }.frame(width: 49, alignment: .leading)
+            }.frame(width: 52, alignment: .leading)
         }.frame(maxWidth: .infinity)
             .accessibilityElement(children: .ignore).accessibilityLabel(description)
         if let openHistory {
@@ -223,57 +254,59 @@ struct OutputControls: View {
     let checking: Bool
     @Environment(\.accessibilityReduceMotion) private var reduced
     let openSound: () -> Void
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.panelPalette) private var palette
 
-    private var tint: Color { scheme == .dark ? .panelMint : .panelAccent }
+    private var tint: Color { palette.accent }
 
     var body: some View {
         let state = audio.state
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 9) {
             if state.isCurrent, let volume = state.volume {
                 HStack(spacing: 6) {
                     Button(action: openSound) {
                         HStack(spacing: 5) {
-                            Text("耳机音量").fontWeight(.semibold)
+                            Text("耳机音量").font(.system(size: 14, weight: .semibold))
                             Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(Color.panelSecondary)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain).help("打开系统声音设置")
+                        }.frame(height: 26).contentShape(Rectangle())
+                    }.buttonStyle(ReadingStyle()).help("打开系统声音设置")
                         .accessibilityLabel("耳机音量，打开系统声音设置")
+                    Text(percent(volume))
+                        .font(.system(size: 15, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .foregroundStyle(state.muted == true ? Color.panelSecondary : tint)
+                        .fixedSize()
                     if let error = audio.error {
-                        Text(error).font(.caption).foregroundStyle(.secondary)
+                        Text(error).font(.callout).foregroundStyle(Color.panelSecondary)
                     } else if state.muted == true {
-                        Text("已静音").font(.caption).foregroundStyle(.secondary)
+                        Text("已静音").font(.callout).foregroundStyle(Color.panelSecondary)
                     }
                     Spacer(minLength: 0)
                     bookmark(state, volume: volume).fixedSize()
-                    Text(percent(volume))
-                        .font(.system(size: 15, weight: .semibold, design: .rounded)).monospacedDigit()
-                        .frame(width: 45, alignment: .trailing)
-                }.frame(height: 22)
+                }.frame(height: 26)
                 HStack(spacing: 9) {
                     if let muted = state.muted {
                         Button { audio.apply(.mute(!muted), from: state) } label: {
                             Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.1.fill")
-                                .foregroundStyle(muted ? tint : Color.primary)
-                                .frame(width: 23, height: 24).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                                .foregroundStyle(muted ? tint : Color.panelSecondary)
+                                .frame(width: 24, height: 24).contentShape(Rectangle())
+                        }.buttonStyle(ReadingStyle())
                             .help(muted ? "取消静音" : "静音").accessibilityLabel(muted ? "取消静音" : "静音")
                     } else {
-                        Image(systemName: "speaker.fill").frame(width: 23)
+                        Image(systemName: "speaker.fill").frame(width: 24).accessibilityHidden(true)
                     }
-                    VolumeSlider(value: volume, tint: state.muted == true ? .secondary : tint) {
+                    VolumeSlider(value: volume, muted: state.muted == true) {
                         audio.apply(.volume($0), from: state)
                     }.id(state.device?.uid).frame(height: 24)
-                    Image(systemName: "speaker.wave.3.fill").frame(width: 23).accessibilityHidden(true)
+                    Image(systemName: "speaker.wave.3.fill").frame(width: 24).accessibilityHidden(true)
                 }
+                .foregroundStyle(Color.panelSecondary)
             } else {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("声音输出").fontWeight(.semibold)
+                        Text("声音输出").font(.system(size: 14, weight: .semibold))
                         let fallback = state.isCurrent ? "使用系统调节音量" : "暂未识别耳机输出"
                         Text(audio.error ?? state.currentName ?? (checking ? "正在确认声音输出…" : fallback))
-                            .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).font(.callout)
+                            .lineLimit(1).truncationMode(.middle).foregroundStyle(Color.panelSecondary).font(.callout)
                     }
                     Spacer(minLength: 0)
                     if state.allows(.useHeadphones) {
@@ -285,9 +318,9 @@ struct OutputControls: View {
                     } else {
                         Button("声音设置…", action: openSound)
                     }
-                }
+                }.buttonStyle(PanelSecondaryStyle())
             }
-        }.frame(height: 52)
+        }.frame(height: 59)
     }
 
     private func percent(_ value: Float) -> String { "\(Int((value * 100).rounded()))%" }
@@ -301,7 +334,7 @@ struct OutputControls: View {
                         Image(systemName: "bookmark.fill")
                         Text(percent(saved)).monospacedDigit()
                     }
-                    .padding(.leading, 8).padding(.trailing, 6).frame(height: 22)
+                    .padding(.leading, 8).padding(.trailing, 6).frame(height: 26)
                     .contentShape(Rectangle())
                 }.help(label).accessibilityLabel(label)
                 Rectangle().fill(tint.opacity(0.28)).frame(width: 1, height: 12)
@@ -311,7 +344,7 @@ struct OutputControls: View {
                     Button("清除常用音量") { audio.forgetVolume() }
                 } label: {
                     Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
-                        .frame(width: 22, height: 22).contentShape(Rectangle())
+                        .frame(width: 26, height: 26).contentShape(Rectangle())
                 }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .help("管理常用音量").accessibilityLabel("管理常用音量")
             } else {
@@ -319,74 +352,22 @@ struct OutputControls: View {
                     HStack(spacing: 4) {
                         Image(systemName: "bookmark")
                         Text("记住音量")
-                    }.padding(.horizontal, 8).frame(height: 22).contentShape(Capsule())
+                    }.padding(.horizontal, 8).frame(height: 26).contentShape(Rectangle())
                 }.help("将 " + percent(volume) + " 设为常用音量")
             }
         }
-        .font(.system(size: 11.5, weight: .medium)).buttonStyle(.plain)
+        .font(.system(size: 12, weight: .medium)).buttonStyle(ReadingStyle())
         .lineLimit(1)
         .foregroundStyle(tint).tint(tint)
-        .background(tint.opacity(0.09), in: Capsule())
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
         .animation(reduced ? nil : .easeOut(duration: 0.18), value: audio.favoriteVolume)
-    }
-}
-
-/// Draw a legible track even in an inactive menu bar popover. NSSlider still
-/// owns pointer tracking, keyboard navigation, focus and accessibility.
-private struct VolumeSlider: NSViewRepresentable {
-    let value: Float
-    let tint: Color
-    let change: (Float) -> Void
-
-    final class Control: NSSlider {
-        var change: ((Float) -> Void)?
-        @objc func moved() { change?(floatValue / 100) }
-    }
-
-    private final class Track: NSSliderCell {
-        override func drawBar(inside rect: NSRect, flipped: Bool) {
-            let bounds = NSRect(x: rect.minX, y: rect.midY - 2.5, width: rect.width, height: 5)
-            let track = NSBezierPath(roundedRect: bounds, xRadius: 2.5, yRadius: 2.5)
-            NSColor.labelColor.withAlphaComponent(0.13).setFill()
-            track.fill()
-            let end = knobRect(flipped: flipped).midX
-            NSGraphicsContext.saveGraphicsState()
-            track.addClip()
-            ((controlView as? NSSlider)?.trackFillColor ?? .controlAccentColor).setFill()
-            NSRect(x: bounds.minX, y: bounds.minY, width: max(0, end - bounds.minX), height: bounds.height).fill()
-            NSGraphicsContext.restoreGraphicsState()
-        }
-    }
-
-    func makeNSView(context: Context) -> Control {
-        let slider = Control(frame: .zero)
-        slider.cell = Track()
-        slider.minValue = 0
-        slider.maxValue = 100
-        slider.isVertical = false
-        slider.isContinuous = true
-        slider.target = slider
-        slider.action = #selector(Control.moved)
-        slider.setAccessibilityLabel("耳机音量")
-        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        return slider
-    }
-
-    func updateNSView(_ slider: Control, context: Context) {
-        slider.change = change
-        let color = NSColor(tint)
-        if slider.trackFillColor != color { slider.trackFillColor = color }
-        let level = value * 100
-        if slider.floatValue != level { slider.floatValue = level }
-        let label = "\(Int(level.rounded()))%"
-        if slider.accessibilityValueDescription() != label { slider.setAccessibilityValueDescription(label) }
     }
 }
 
 struct PromptMenu: View {
     let deadline: Date?
     let change: (Date?) -> Void
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.panelPalette) private var palette
 
     var body: some View {
         Menu {
@@ -411,7 +392,7 @@ struct PromptMenu: View {
                 }
             }
         }
-        .tint(deadline == nil ? Color.panelSecondary : (scheme == .dark ? .panelMint : .panelAccent))
+        .tint(deadline == nil ? Color.panelSecondary : palette.accent)
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .help("暂停开盖和连接提示，保留低电量提醒")
     }

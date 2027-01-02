@@ -6,46 +6,46 @@ import BudsCore
 struct SoundField: View {
     let mode: NoiseMode?
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.panelPalette) private var palette
 
     var body: some View {
         let weights = AnimatablePair<CGFloat, CGFloat>(
             mode == .cancellation ? 1 : 0,
             mode == .transparency ? 1 : 0)
-        Waves(animatableData: weights, tint: scheme == .dark ? .panelMint : .panelAccent)
-            .frame(height: 70).padding(.horizontal, 12)
-            .opacity(mode == nil ? 0.21 : 0.76)
+        Waves(animatableData: weights, tint: palette.accent)
+            .frame(height: 72).padding(.horizontal, 4)
+            .opacity(mode == nil ? 0 : 0.82)
             .animation(reduced ? nil : .linear(duration: 0.42), value: weights)
             .accessibilityHidden(true).allowsHitTesting(false)
     }
 
     /// One interpolated pair drives both sides. Stagger in the drawing,
-    /// avoiding 28 independent layout animations and delayed transactions.
+    /// avoiding independent layout animations and delayed transactions.
     private struct Waves: View, Animatable {
         var animatableData: AnimatablePair<CGFloat, CGFloat>
         let tint: Color
-        private static let quiet: [CGFloat] = [6, 16, 36, 52, 30, 17, 11, 7, 5, 3, 3, 3, 3, 3]
-        private static let open: [CGFloat] = [7, 16, 31, 49, 64, 37, 19, 30, 42, 25, 16, 10, 6, 3]
+        private static let quiet: [CGFloat] = [6, 12, 23, 39, 56, 38, 19, 12, 18, 27, 16, 10, 6, 4, 3, 2, 2, 2]
+        private static let open: [CGFloat] = [8, 16, 25, 39, 29, 19, 30, 52, 65, 43, 23, 14, 26, 32, 20, 11, 6, 3]
 
         private func weight(_ progress: CGFloat, delay: Int) -> CGFloat {
-            let t = min(1, max(0, (progress - CGFloat(delay) * 0.025) / 0.675))
+            let t = min(1, max(0, (progress - CGFloat(delay) * 0.02) / 0.66))
             return t * t * (3 - 2 * t)
         }
 
         var body: some View {
             Canvas { context, size in
-                let edge = size.width / 2 - 64
+                let edge = size.width / 2 - 70
                 for i in Self.open.indices {
-                    let quiet = weight(animatableData.first, delay: 13 - i)
+                    let quiet = weight(animatableData.first, delay: Self.open.count - 1 - i)
                     let open = weight(animatableData.second, delay: i)
-                    let height = 3 + (Self.quiet[i] - 3) * quiet + (Self.open[i] - 3) * open
-                    let x = edge - CGFloat(i) * 6.35 - 3
+                    let height = 2 + (Self.quiet[i] - 2) * quiet + (Self.open[i] - 2) * open
+                    let x = edge - CGFloat(i) * 5 - 2.5
                     var bars = Path()
-                    for origin in [x, size.width - x - 3] {
-                        let rect = CGRect(x: origin, y: (size.height - height) / 2, width: 3, height: height)
+                    for origin in [x, size.width - x - 2.5] {
+                        let rect = CGRect(x: origin, y: (size.height - height) / 2, width: 2.5, height: height)
                         bars.addRoundedRect(in: rect, cornerSize: CGSize(width: 1.5, height: 1.5))
                     }
-                    context.fill(bars, with: .color(tint.opacity(1 - Double(i) / 16)))
+                    context.fill(bars, with: .color(tint.opacity(1 - Double(i) / 20)))
                 }
             }
         }
@@ -64,26 +64,27 @@ struct NoiseControls: View {
     ]
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.panelPalette) private var palette
 
     var body: some View {
-        VStack(spacing: 9) {
+        VStack(spacing: 5) {
             HStack(spacing: 6) {
-                Text("噪声控制").fontWeight(.semibold).fixedSize()
+                Text("噪声控制").font(.system(size: 14, weight: .semibold)).fixedSize()
                 Spacer(minLength: 0)
                 Group {
                     if busy {
                         Text(pending == nil ? "正在读取…" : "正在切换…")
                     } else if let error {
-                        Text(error).lineLimit(1).minimumScaleFactor(0.9).help(error)
-                        Button { select(nil) } label: {
-                            Image(systemName: "arrow.clockwise").frame(width: 20, height: 20)
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain).help("重新读取噪声模式").accessibilityLabel("重新读取噪声模式")
+                        Text(error).foregroundStyle(scheme.panelWarning)
+                            .lineLimit(1).minimumScaleFactor(0.9).help(error)
+                        Button("刷新") { select(nil) }
+                            .buttonStyle(PanelSecondaryStyle())
+                            .help("重新读取噪声模式").accessibilityLabel("重新读取噪声模式")
                     } else if mode == .off {
                         Text("切换前请戴好两只耳机")
                     }
-                }.font(.system(size: 11.5)).foregroundStyle(.secondary)
-            }.frame(height: 18)
+                }.font(.system(size: 12)).foregroundStyle(Color.panelSecondary)
+            }.frame(height: 26)
 
             HStack(spacing: 4) {
                 ForEach(Self.choices, id: \.mode) { item in
@@ -97,6 +98,9 @@ struct NoiseControls: View {
                 }
             }
             .overlay { highlight.allowsHitTesting(false).accessibilityHidden(true) }
+            .padding(4)
+            .background(.primary.opacity(scheme == .dark ? 0.085 : 0.055),
+                        in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             .disabled(busy)
         }
     }
@@ -111,9 +115,9 @@ struct NoiseControls: View {
                     ForEach(Self.choices, id: \.mode) { label($0, selected: true) }
                 }
                 .foregroundStyle(scheme == .dark ? Color.black : .white)
-                .background(scheme == .dark ? Color.panelMint : Color.panelAccent)
+                .background(palette.accent)
                 .mask(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .frame(width: width)
                         .offset(x: CGFloat(index) * (width + 4))
                         .animation(reduced ? nil : .spring(response: 0.32, dampingFraction: 0.88), value: index)
@@ -123,13 +127,13 @@ struct NoiseControls: View {
     }
 
     private func label(_ item: Choice, selected: Bool) -> some View {
-        VStack(spacing: 4) {
+        HStack(spacing: 7) {
             Group {
                 if pending == item.mode { ProgressView().controlSize(.small) }
-                else { Image(systemName: item.symbol).font(.system(size: 17, weight: .medium)) }
-            }.frame(height: 20)
-            Text(item.title).font(.system(size: 12, weight: selected ? .semibold : .medium))
-        }.frame(maxWidth: .infinity).frame(height: 54)
+                else { Image(systemName: item.symbol).font(.system(size: 15, weight: .medium)) }
+            }.frame(width: 18, height: 20)
+            Text(item.title).font(.system(size: 13, weight: selected ? .semibold : .medium))
+        }.frame(maxWidth: .infinity).frame(height: 38)
     }
 }
 
@@ -139,7 +143,7 @@ private struct ModePress: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(.primary.opacity(hover ? 0.05 : 0), in: RoundedRectangle(cornerRadius: 12))
+            .background(.primary.opacity(hover ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 9))
             .onHover { hover = $0 }
             .scaleEffect(configuration.isPressed && !reduced ? 0.95 : 1)
             .opacity(configuration.isPressed ? 0.72 : 1)

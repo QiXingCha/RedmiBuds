@@ -72,7 +72,10 @@ bin="$(swift build --show-bin-path)/RedmiBuds"
 
 ```sh
 cwebp -q 91 -m 6 -sharp_yuv -metadata none work/panels/overview.png -o Docs/Preview.webp
+cwebp -q 91 -m 6 -sharp_yuv -metadata none work/panels/volume.png -o Docs/Volume.webp
 ```
+
+`--render-panels` 还会导出 `themes.png` 和 `themes-dark.png`，可对照四款额外配色。`volume.png` 并排展示五款音量条的两种系统外观。用 `single.png` 和 `charging.png` 检查音量条的 0% 和 100% 端点，`off.png` 展示静音状态。
 
 ## 打包与公开前检查
 
