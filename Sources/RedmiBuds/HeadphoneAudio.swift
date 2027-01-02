@@ -65,8 +65,7 @@ final class HeadphoneAudio: ObservableObject {
     @Published private(set) var state = OutputState()
     @Published private(set) var switching = false
     @Published private(set) var error: String?
-    @Published private(set) var favoriteVolume: Float?
-    private static let volumeKey = "favoriteHeadphoneVolume"
+    @Published private(set) var presets: VolumePresets
     private let preferences: UserDefaults?
     private let hardware: OutputHardware
     private let confirmationDelay: Duration
@@ -74,15 +73,14 @@ final class HeadphoneAudio: ObservableObject {
     private var paired = [Headset]()
     private var removeListeners: (() -> Void)?
     private var confirmation: Task<Void, Never>?
+    private weak var activeDrag: VolumeDrag?
 
     init(hardware: OutputHardware = MacAudio(), confirmationDelay: Duration = .milliseconds(1500),
          preferences: UserDefaults? = nil) {
         self.hardware = hardware
         self.confirmationDelay = confirmationDelay
         self.preferences = preferences
-        if let value = preferences?.object(forKey: Self.volumeKey) as? Float, (0...1).contains(value) {
-            favoriteVolume = value
-        }
+        presets = VolumePresets(preferences: preferences)
     }
 
     deinit {
@@ -103,28 +101,51 @@ final class HeadphoneAudio: ObservableObject {
 
     func reload() { refresh(discover: true) }
 
-    // One explicit preference shared across headphones. No device identifiers
-    // on disk, and neither saving nor reconnecting sends an audio command.
-    func rememberVolume(from displayed: OutputState) {
+    // Only explicit edits persist. Never store device identifiers or send
+    // commands on save/reconnect. An open menu can outlive a device change.
+    func rememberVolume(from displayed: OutputState, replacing old: Float? = nil) {
         guard headset != nil, displayed == state, let volume = displayed.volume,
               displayed.allows(.volume(volume)) else { return }
-        preferences?.set(volume, forKey: Self.volumeKey)
-        favoriteVolume = volume
+        updatePresets(presets.adding(volume, replacing: old))
     }
 
-    func forgetVolume() {
-        preferences?.removeObject(forKey: Self.volumeKey)
-        favoriteVolume = nil
+    func forgetVolume(_ level: Float) {
+        updatePresets(presets.removing(level))
     }
 
-    func restoreVolume(from displayed: OutputState) {
-        guard let favoriteVolume else { return }
-        apply(.volume(favoriteVolume), from: displayed)
+    private func updatePresets(_ next: VolumePresets) {
+        guard next != presets else { return }
+        next.save(to: preferences)
+        presets = next
+    }
+
+    func restoreVolume(_ level: Float, from displayed: OutputState) {
+        guard presets.values.contains(level) else { return }
+        activeDrag?.finish(commit: false)
+        apply(.volume(level), from: displayed)
+    }
+
+    // The first event of a drag is synchronous. Cancel its trailing value
+    // on suspension even if the same device returns before mouse-up.
+    func adjustVolume(_ level: Float, from displayed: OutputState, during drag: VolumeDrag?) -> Float? {
+        if activeDrag !== drag {
+            activeDrag?.finish(commit: false)
+            activeDrag = drag
+        }
+        guard headset != nil, state.device == displayed.device, state.isCurrent else {
+            drag?.finish(commit: false)
+            return nil
+        }
+        apply(.volume(level), from: displayed)
+        if error != nil { drag?.finish(commit: false) }
+        return state.device == displayed.device ? state.volume : nil
     }
 
     // Keep the last frame intact as the dashboard slides away. No listeners,
     // callbacks or writes remain active, and show() will revalidate the route.
     func suspend() {
+        activeDrag?.finish(commit: false)
+        activeDrag = nil
         removeListeners?()
         removeListeners = nil
         confirmation?.cancel()
@@ -154,6 +175,9 @@ final class HeadphoneAudio: ObservableObject {
         }
         let next = hardware.read(device)
         guard next != state else { return }
+        if next.device != state.device || next.currentID != state.currentID || next.volume == nil {
+            activeDrag?.finish(commit: false)
+        }
         if next.isCurrent || next.device != state.device {
             confirmation?.cancel()
             confirmation = nil
@@ -210,9 +234,9 @@ final class HeadphoneAudio: ObservableObject {
     }
 
     #if DEBUG
-    func simulate(_ snapshot: OutputState, favorite: Float? = nil) {
+    func simulate(_ snapshot: OutputState, presets: [Float] = []) {
         state = snapshot
-        favoriteVolume = favorite
+        self.presets = VolumePresets(presets)
     }
     #endif
 }

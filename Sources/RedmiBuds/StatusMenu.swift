@@ -5,7 +5,7 @@ import BudsCore
 @MainActor
 final class StatusMenu: NSMenu {
     enum Command: Equatable {
-        case status, history(Headset), pause(PromptPause), resume, settings, quit
+        case status, history(Headset), compact(Bool), pause(PromptPause), resume, settings, quit
     }
 
     private(set) var selection: Command?
@@ -16,7 +16,7 @@ final class StatusMenu: NSMenu {
             (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
     }
 
-    init(heading: String, levels: Levels?, historyTarget: Headset?, learning: Bool, deadline: Date?) {
+    init(heading: String, levels: Levels?, historyTarget: Headset?, learning: Bool, deadline: Date?, compact: Bool) {
         super.init(title: "Redmi Buds")
         autoenablesItems = false
 
@@ -54,6 +54,8 @@ final class StatusMenu: NSMenu {
         pause.isEnabled = true
         if deadline != nil { item("立即恢复提示", "bell", command: .resume) }
         addItem(.separator())
+        item("精简面板", "arrow.down.right.and.arrow.up.left", key: "k", command: .compact(!compact))
+            .state = compact ? .on : .off
         item("设置…", "gearshape", key: ",", command: .settings)
         item("退出 Redmi Buds", "power", key: "q", command: .quit)
     }
