@@ -9,6 +9,7 @@ final class MiWearClient {
     private var state = State.idle
     private let link: MiWearTransport
     private let timeout: TimeInterval
+    private var replyTimeout: TimeInterval?
     private var refreshServices = false
     private var sequence: UInt8 = 0
     private var stream = MiWearStream()
@@ -60,16 +61,6 @@ final class MiWearClient {
 
     func noise(_ target: NoiseMode? = nil, strength: UInt8 = 0,
                retryOpen: Bool = false) async throws -> (NoiseMode, UInt8) {
-        if target == nil && retryOpen {
-            // A fresh panel read has no preceding battery retry. Recover
-            // once, strictly before any settings command could be sent.
-            do { return try await readMode() }
-            catch MiWearFailure.opening {
-                try Task.checkCancellation()
-                retryStalledOpen()
-                return try await readMode()
-            }
-        }
         if let target {
             do {
                 guard case .acknowledged = try await exchange(.setNoise(target, strength: strength)) else {
@@ -79,21 +70,41 @@ final class MiWearClient {
                 // Receipt is uncertain. Only query state from here on.
             }
         }
-        let first = try await readMode()
-        guard let target, first.0 != target else { return first }
-        // A device may acknowledge the change before applying it.
+        // Share one extra F3 between transport recovery and checking a
+        // stale result. Never repeat F2, even when its acknowledgement is lost.
+        do {
+            let first = try await readMode(replyTimeout: min(timeout, 1.5))
+            // The buds can acknowledge a change before applying it.
+            guard let target, first.0 != target else { return first }
+        } catch let error as MiWearFailure {
+            try Task.checkCancellation()
+            switch error {
+            case .opening, .service:
+                guard retryOpen || target != nil else { throw error }
+            case .timeout:
+                // A channel can still report isOpen after it stops delivering
+                // replies. Retire it before asking for a fresh sequence.
+                if state == .ready { reset() }
+            case .closed, .write: break
+            case .disconnected, .busy, .rejected: throw error
+            }
+            trace("模式读取失败（\(error)），稍后重试一次")
+        }
         try await Task.sleep(for: .milliseconds(200))
+        retryStalledOpen()
+        if state == .idle { refreshServices = true }
         return try await readMode()
     }
 
-    private func readMode() async throws -> (NoiseMode, UInt8) {
-        guard case .noise(let mode, let strength) = try await exchange(.noise) else {
+    private func readMode(replyTimeout: TimeInterval? = nil) async throws -> (NoiseMode, UInt8) {
+        guard case .noise(let mode, let strength) = try await exchange(.noise, replyTimeout: replyTimeout) else {
             throw MiWearFailure.rejected
         }
         return (mode, strength)
     }
 
-    private func exchange(_ command: MiWearReader.Command) async throws -> MiWearReader.Reply {
+    private func exchange(_ command: MiWearReader.Command,
+                          replyTimeout: TimeInterval? = nil) async throws -> MiWearReader.Reply {
         try Task.checkCancellation()
         guard state != .stopped else { throw MiWearFailure.disconnected }
         guard completion == nil else { throw MiWearFailure.busy }
@@ -104,6 +115,7 @@ final class MiWearClient {
         if state == .ready && !link.isOpen { reset() }
         return try await withCheckedThrowingContinuation { continuation in
             completion = continuation
+            self.replyTimeout = replyTimeout
             sequence &+= 1
             reader = MiWearReader(command, sequence: sequence)
             if state == .ready {
@@ -117,7 +129,7 @@ final class MiWearClient {
         }
     }
 
-    private func armDeadline() {
+    private func armDeadline(after delay: TimeInterval? = nil) {
         deadline?.cancel()
         let job = DispatchWorkItem { [weak self] in
             guard let self, self.completion != nil else { return }
@@ -134,12 +146,12 @@ final class MiWearClient {
             }
         }
         deadline = job
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: job)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (delay ?? timeout), execute: job)
     }
 
     private func transmit() {
         guard let reader else { return }
-        armDeadline()
+        armDeadline(after: replyTimeout)
         if !link.send(reader.request) {
             reset()
             finish(.failure(.write))

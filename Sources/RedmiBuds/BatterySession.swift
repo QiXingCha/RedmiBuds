@@ -1,18 +1,19 @@
 import Foundation
 import BudsCore
 
-/// All reads for one paired headset share a single cancellable cycle. Only the
-/// foreground cycle retries. Automatic checks are opt-in, one-shot and paced
-/// from completion so a stalled peripheral cannot accumulate more work.
+/// One battery cycle per paired headset. Only its direct requests occupy
+/// the control channel. Delay and system fallback leave it free for the UI.
 @MainActor
 final class BatterySession {
     private var query: MiWearClient?
     private var headset: Headset?
     private var paused = false
     private var cycle: Task<Void, Never>?
+    private var directRead: Task<Levels?, Never>?
     private var noiseTask: Task<Void, Never>?
     private var hintTask: Task<Void, Never>?
     private var checkingHint = false
+    private var awaitingControlChannel = false
     private var releaseTimer: Timer?
     private let idleDelay: TimeInterval
     private let systemRead: (String, BudsModel) async -> Levels?
@@ -134,13 +135,18 @@ final class BatterySession {
     private func attach(_ client: MiWearClient?) {
         query = client
         client?.trace = { [weak self] in self?.trace($0) }
-        client?.onLateOpen = { [weak self] in
-            guard let self, self.controlsVisible, self.noiseError != nil else { return }
-            self.updateNoise()
-        }
+        client?.onLateOpen = { [weak self] in self?.controlChannelReady() }
         client?.onNoiseHint = { [weak self] mode, strength in
             self?.checkHint(mode, strength: strength)
         }
+    }
+
+    // Audio can be ready before MIWEAR. A late open or a direct battery
+    // reply is evidence the link is usable again. Never replay a selection.
+    private func controlChannelReady() {
+        guard awaitingControlChannel, controlsVisible, query?.isReady == true else { return }
+        trace("控制通道已恢复，重新读取模式")
+        updateNoise()
     }
 
     private func cancelHint() {
@@ -201,10 +207,13 @@ final class BatterySession {
         releaseTimer = nil
         cycle?.cancel()
         cycle = nil
+        directRead?.cancel()
+        directRead = nil
         fallback?.cancel()
         fallback = nil
         noiseTask?.cancel()
         noiseTask = nil
+        awaitingControlChannel = false
         noise = nil
         requested = nil
         noiseError = nil
@@ -217,13 +226,12 @@ final class BatterySession {
         watch.clear(keepWarning: keepWarning)
     }
 
-    private func readOrSelect(_ mode: NoiseMode?, using query: MiWearClient,
-                              retryOpen: Bool) async throws -> (NoiseMode, UInt8) {
-        guard let mode else { return try await query.noise(retryOpen: retryOpen) }
+    private func readOrSelect(_ mode: NoiseMode?, using query: MiWearClient) async throws -> (NoiseMode, UInt8) {
+        guard let mode else { return try await query.noise(retryOpen: true) }
         if noise == mode {
             // A gesture or a change on insertion may have overtaken the UI.
             // Do not write if the buds still agree with the highlighted item.
-            let current = try await query.noise()
+            let current = try await query.noise(retryOpen: true)
             try Task.checkCancellation()
             if current.0 == mode { return current }
             strengths[current.0] = current.1
@@ -232,19 +240,21 @@ final class BatterySession {
         return try await query.noise(mode, strength: strength)
     }
 
-    // Capture only the preceding operation so the two tasks never await each other.
+    // Wait for the current packet only. A battery retry will in turn wait
+    // for this entire operation, including any independent readback.
     func updateNoise(_ mode: NoiseMode? = nil, manual: Bool = false) {
         guard !paused, supportsNoise, let query, !noiseBusy else { return }
+        awaitingControlChannel = false
         requested = mode
         noiseError = nil
         cancelHint()
-        let preceding = cycle
+        let preceding = directRead
         noiseTask = Task { [weak self] in
-            await preceding?.value
+            _ = await preceding?.value
             guard let self, !Task.isCancelled else { return }
             if manual { query.retryStalledOpen() }
             do {
-                let (actual, value) = try await self.readOrSelect(mode, using: query, retryOpen: preceding == nil)
+                let (actual, value) = try await self.readOrSelect(mode, using: query)
                 guard !Task.isCancelled else { return }
                 self.noise = actual
                 self.strengths[actual] = value
@@ -257,6 +267,7 @@ final class BatterySession {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.noise = nil
+                self.awaitingControlChannel = !query.isReady
                 switch error as? MiWearFailure {
                 case .opening: self.noiseError = "控制未连接，请点刷新"
                 case .service: self.noiseError = "找不到控制服务"
@@ -273,7 +284,7 @@ final class BatterySession {
             self.onNoiseChange()
             // The first reading can be from the moment the case opens. Check
             // charging flags again on the same link once the user opens controls.
-            if self.controlsVisible, query.isReady, let levels = self.levels,
+            if self.controlsVisible, self.noise != nil, query.isReady, let levels = self.levels,
                levels.left?.charging == true || levels.right?.charging == true {
                 self.refresh(.foreground)
             }
@@ -311,6 +322,22 @@ final class BatterySession {
         onChange(nil)
     }
 
+    private func readDirect(retryOpen: Bool) async -> Levels? {
+        while let pending = noiseTask {
+            await pending.value
+            guard !Task.isCancelled else { return nil }
+        }
+        guard let query, !Task.isCancelled else { return nil }
+        let read = Task { await query.readBattery(retryOpen: retryOpen) }
+        directRead = read
+        let levels = await read.value
+        // A cancelled cycle may resume after another headset has been bound.
+        guard !Task.isCancelled else { return nil }
+        directRead = nil
+        if levels != nil { controlChannelReady() }
+        return levels
+    }
+
     private func fetch(model: BudsModel, address: String,
                        request: BatteryReadPacing.Request) async -> Levels? {
         let direct = model == .redmi8Pro
@@ -331,7 +358,7 @@ final class BatterySession {
         fallback = system
         guard direct else { return await system.value }
         let started = now
-        let first = await query?.readBattery(retryOpen: request == .retry)
+        let first = await readDirect(retryOpen: request == .retry)
         guard !Task.isCancelled else { return nil }
         if let first {
             provisional.direct = first
@@ -345,7 +372,7 @@ final class BatterySession {
             let delay = max(0, 4.1 - (now - started))
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled else { return nil }
-            let second = await query?.readBattery(retryOpen: true)
+            let second = await readDirect(retryOpen: true)
             guard !Task.isCancelled else { return nil }
             if let second {
                 provisional.direct = second.includingCase(from: first)
