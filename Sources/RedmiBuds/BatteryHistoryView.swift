@@ -6,7 +6,7 @@ private typealias Part = BatteryHistory.Part
 private extension Part {
     func color(_ dark: Bool) -> Color {
         switch self {
-        case .left: return dark ? .panelMint : .panelAccent
+        case .left: return dark ? Color(red: 0.32, green: 0.85, blue: 0.88) : Color(red: 0.015, green: 0.45, blue: 0.52)
         case .right: return dark ? Color(red: 0.65, green: 0.71, blue: 1) : Color(red: 0.25, green: 0.33, blue: 0.78)
         case .box: return dark ? Color(red: 1, green: 0.74, blue: 0.36) : Color(red: 0.70, green: 0.36, blue: 0.02)
         case .combined: return dark ? .green : Color(red: 0.07, green: 0.48, blue: 0.23)
@@ -94,7 +94,8 @@ private struct HistoryReadings: View {
     // AppKit may retain a shortcut action across multiple key presses.
     private var cursorIndex: Int { displayed.index(in: history) ?? samples.startIndex }
 
-    private var tint: Color { scheme == .dark ? .panelMint : .panelAccent }
+    @Environment(\.panelPalette) private var palette
+    private var tint: Color { palette.accent }
 
     private var status: String {
         if demo { return displayed.reference == nil ? "在图上拖动，比较两次读数" : "移动指针，查看与基准的差值" }
@@ -169,11 +170,9 @@ private struct HistoryReadings: View {
                 HStack(spacing: 4) {
                     Image(systemName: pinned ? "pin.slash" : "pin")
                     Text(pinned ? "恢复首条" : "设为基准")
-                }.font(.callout.weight(.medium)).foregroundStyle(tint)
-                    .padding(.horizontal, 8).frame(height: 23)
-                    .background(tint.opacity(0.09), in: Capsule()).contentShape(Capsule())
+                }
             }
-            .buttonStyle(.plain).fixedSize().keyboardShortcut("d", modifiers: .command)
+            .buttonStyle(PanelSecondaryStyle()).keyboardShortcut("d", modifiers: .command)
             .help(pinned ? "重新与首条读数比较" : "将选中的读数设为基准，并与最新读数比较")
         }
     }
@@ -185,11 +184,8 @@ private struct HistoryReadings: View {
                 .background(tint.opacity(0.08), in: Circle()).accessibilityHidden(true)
             if period != .all {
                 Text("这个时段只有一条读数").font(.system(size: 14, weight: .semibold))
-                Button { period = .all } label: {
-                    Text("查看全部时段").font(.callout.weight(.medium)).foregroundStyle(tint)
-                        .padding(.horizontal, 10).frame(height: 25)
-                        .background(tint.opacity(0.09), in: Capsule()).contentShape(Capsule())
-                }.buttonStyle(.plain)
+                Button("查看全部时段") { period = .all }
+                    .buttonStyle(PanelSecondaryStyle())
             } else {
                 Text(samples.isEmpty ? "还没有电量记录" : "下次读数后显示趋势")
                     .font(.system(size: 14, weight: .semibold))
@@ -251,9 +247,9 @@ private struct HistoryReadings: View {
                 if charging { Image(systemName: "bolt.fill").font(.caption) }
             }
             Text(value).font(.system(size: 22, weight: .semibold, design: .rounded))
-                .monospacedDigit().foregroundStyle(cell == nil ? Color.secondary : .primary)
+                .monospacedDigit().foregroundStyle(cell == nil ? Color.panelSecondary : .primary)
             if reference != nil {
-                Text(delta).font(.system(size: 11.5, weight: .medium, design: .rounded))
+                Text(delta).font(.system(size: 12, weight: .medium, design: .rounded))
                     .monospacedDigit().foregroundStyle(Color.panelSecondary)
             }
         }
@@ -281,7 +277,7 @@ private struct HistoryReadings: View {
             } else {
                 Text("\(samples.count) 次读数").monospacedDigit()
                 Spacer()
-                Text("点选上方电量查看高低点")
+                Text("点选电量查看最高和最低值")
             }
         }
         .frame(height: 24).font(.callout).buttonStyle(.plain)
@@ -300,9 +296,9 @@ private struct HistoryReadings: View {
                 Text("\(point.percent)%").fontWeight(.semibold).monospacedDigit()
             }
             .foregroundStyle(ink).padding(.horizontal, 8).frame(height: 24)
-            .background(ink.opacity(0.09), in: Capsule())
-            .overlay(Capsule().strokeBorder(ink.opacity(selected ? 0.55 : 0)))
-            .contentShape(Capsule())
+            .background(ink.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ink.opacity(selected ? 0.55 : 0)))
+            .contentShape(Rectangle())
         }
         .keyboardShortcut(up ? .upArrow : .downArrow, modifiers: [])
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -328,7 +324,7 @@ private struct HistoryReadings: View {
                 Text(period.rawValue)
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
             }
-            .font(.system(size: 11.5, weight: .medium))
+            .font(.system(size: 12, weight: .medium))
             .foregroundStyle(tint).padding(.horizontal, 8).frame(height: 22)
             .background(tint.opacity(0.09), in: Capsule())
         }
@@ -401,7 +397,7 @@ private struct HistoryReadings: View {
                     .help("点击选中读数，拖动比较起点和终点的电量")
                 }.padding(.vertical, 7)
             }
-            .frame(height: 102)
+            .frame(height: 116)
             .id(period)
             .transition(.opacity)
             .animation(focusAnimation, value: period)
@@ -419,12 +415,12 @@ private struct HistoryReadings: View {
             .frame(height: 22).padding(.leading, 39)
         }
         .padding(.trailing, 5)
-        .font(.system(size: 11, design: .rounded)).monospacedDigit().foregroundStyle(Color.panelSecondary)
+        .font(.system(size: 11.5, design: .rounded)).monospacedDigit().foregroundStyle(Color.panelSecondary)
     }
 
     private func endpoint(_ sample: BatteryHistory.Sample, latest: Bool) -> some View {
         Button { select(latest ? samples.endIndex - 1 : samples.startIndex) } label: {
-            axisLabel(sample.date).frame(height: 22).contentShape(Rectangle())
+            axisLabel(sample.date).frame(height: 26).contentShape(Rectangle())
         }
         .buttonStyle(AxisButtonStyle(tint: tint))
         .keyboardShortcut(latest ? .rightArrow : .leftArrow, modifiers: .command)
@@ -469,9 +465,9 @@ private struct HistoryReadings: View {
                 HStack(spacing: 7) {
                     clock(date, seconds: true).fontWeight(.medium)
                     Text(latest ? "最新" : "回到最新").font(.callout)
-                        .foregroundStyle(scheme == .dark ? Color.panelMint : .panelAccent)
-                }.monospacedDigit().contentShape(Rectangle())
-            }.buttonStyle(.plain)
+                        .foregroundStyle(tint)
+                }.monospacedDigit().padding(.horizontal, 8).frame(height: 30).contentShape(Rectangle())
+            }.buttonStyle(ReadingStyle())
                 .accessibilityLabel(latest ? "最新读数" : "回到最新读数")
                 .accessibilityValue(Text("第 \(ordinal) 条，共 \(samples.count) 条，\(date, format: .dateTime.month().day().hour().minute().second())"))
                 .accessibilityAdjustableAction { direction in

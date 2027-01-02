@@ -659,7 +659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
             // AppKit delays didClose until the popover animation finishes.
             // A second click in that interval can close the same panel twice.
             panel.animates = false
-            panel.contentViewController = NSHostingController(rootView: Controls(app: self))
+            panel.contentViewController = NSHostingController(rootView: LiveControls(app: self))
         }
         let event = NSApp.currentEvent?.type
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -693,7 +693,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         RunLoop.main.add(expiry, forMode: .common)
     }
 
+    // Offline previews use a constant binding, independent of the user's choice.
+    @MainActor private struct LiveControls: View {
+        let app: AppDelegate
+        @AppStorage("panelTheme") private var theme: PanelTheme = .glacier
+
+        var body: some View { Controls(app: app, theme: $theme) }
+    }
+
     @MainActor private struct Controls: View {
+        @Binding var theme: PanelTheme
+        init(app: AppDelegate, theme: Binding<PanelTheme> = .constant(.glacier)) {
+            self.app = app
+            _theme = theme
+        }
+
         @ObservedObject var app: AppDelegate
         @Environment(\.accessibilityReduceMotion) private var reduced
         @Environment(\.colorScheme) private var scheme
@@ -704,7 +718,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         private var login: SMAppService.Status { SMAppService.mainApp.status }
         private var canSwitch: Bool { !learning && app.attempt == nil }
         private var canRefresh: Bool { app.historyTarget != nil }
-        private var tint: Color { scheme == .dark ? .panelMint : .panelAccent }
+        private var tint: Color { theme.palette(scheme).accent }
 
         private var subtitle: String {
             if learning { return "正在识别开盖信号" }
@@ -730,7 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
         }
 
         var body: some View {
-            VStack(spacing: 12) {
+            VStack(spacing: 0) {
                 ZStack(alignment: .top) {
                     switch app.page {
                     case .dashboard: dashboard.transition(transition(.leading))
@@ -752,32 +766,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                 }
                 // On an 8 Pro keep the toolbar and footer in place when
                 // switching pages. Shorter layouts can size to their content.
-                .frame(minHeight: connected && battery.supportsNoise ? 421 : nil, alignment: .top)
+                .frame(minHeight: connected && battery.supportsNoise ? 436 : nil, alignment: .top)
                 .clipped()
+                Divider().padding(.top, 14).padding(.horizontal, 4)
                 HStack {
                     if app.page == .dashboard && !connected && (app.selected?.address == nil || !ready) {
                         Button { leave(app.preview) } label: {
-                            Label("预览动画", systemImage: "play.circle")
+                            Label("预览动画", systemImage: "play.circle").padding(5)
                         }.disabled(!canSwitch)
                     } else {
                         Button { leave(app.openBluetooth) } label: {
                             HStack(spacing: 4) {
                                 Text("蓝牙设置")
                                 Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold))
-                            }
+                            }.padding(5)
                         }
                     }
                     Spacer()
                     Button { app.quit() } label: {
-                        Label("退出", systemImage: "power")
+                        Label("退出", systemImage: "power").padding(5)
                     }.help("退出 Redmi Buds").accessibilityLabel("退出 Redmi Buds")
-                }.buttonStyle(.plain).font(.callout).foregroundStyle(Color.panelSecondary)
-                    .frame(height: 22).padding(.horizontal, 5)
+                }.buttonStyle(ReadingStyle()).font(.callout).foregroundStyle(Color.panelSecondary)
+                    .frame(height: 44)
                     .overlay { PromptMenu(deadline: app.prompts.deadline, change: app.prompts.setPause) }
             }
-            .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 11)
-            .frame(width: 356).background(PanelBackground()).clipped()
+            .padding(.horizontal, 16).padding(.top, 16)
+            .frame(width: 356).background(PanelBackground(dashboard: app.page == .dashboard)).clipped()
             .tint(tint)
+            .environment(\.panelPalette, theme.palette(scheme))
         }
 
         private func transition(_ edge: Edge) -> AnyTransition {
@@ -800,7 +816,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
 
         private func pageHeader(_ title: String, back: Page = .dashboard) -> some View {
             ZStack {
-                Text(title).font(.system(size: 16, weight: .semibold))
+                Text(title).font(.system(size: 17, weight: .semibold))
                 HStack {
                     PanelIcon(label: "返回", symbol: "chevron.left") { navigate(to: back) }
                         .keyboardShortcut("[", modifiers: .command)
@@ -821,18 +837,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
 
         private var header: some View {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(app.productName).font(.system(size: 18, weight: .semibold))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(app.productName).font(.system(size: 19, weight: .bold))
                         .tracking(-0.4).lineLimit(1).minimumScaleFactor(0.8)
                     HStack(spacing: 6) {
-                        Circle().fill(connected ? Color.green : (ready ? Color.secondary : .orange))
-                            .frame(width: 7, height: 7).accessibilityHidden(true)
+                        if connected, ready, !learning, app.warning != nil {
+                            Image(systemName: "battery.25percent").foregroundStyle(scheme.panelWarning)
+                                .accessibilityHidden(true)
+                        } else {
+                            Circle().fill(connected ? scheme.panelGreen : (ready ? Color.secondary : .orange))
+                                .frame(width: 7, height: 7).accessibilityHidden(true)
+                        }
                         Text(subtitle).font(.system(size: 12, weight: .medium))
-                            .lineLimit(1).minimumScaleFactor(0.85).foregroundStyle(Color.panelSecondary)
+                            .lineLimit(1).minimumScaleFactor(0.85)
+                            .foregroundStyle(Color.panelSecondary).help(subtitle)
                     }
                 }
                 Spacer(minLength: 0)
-                HStack(spacing: 8) {
+                HStack(spacing: 3) {
                     // Keep Settings first in the keyboard navigation order.
                     PanelIcon(label: "设置", symbol: "gearshape") { navigate(to: .settings) }
                         .keyboardShortcut(",", modifiers: .command)
@@ -842,7 +864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                         refreshButton
                     }
                 }
-            }.frame(height: 42).padding(.horizontal, 4)
+            }.frame(height: 44).padding(.leading, 5)
         }
 
         private var dashboard: some View {
@@ -852,8 +874,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                     leave(app.showCurrent)
                 }.disabled(learning)
                 if connected {
-                    batteryRow.padding(.top, 3).padding(.bottom, 14)
-                    VStack(spacing: 11) {
+                    batteryRow.padding(.top, 4).padding(.bottom, 14)
+                    Divider().padding(.horizontal, 4)
+                    VStack(spacing: 18) {
                         if battery.supportsNoise {
                             NoiseControls(mode: battery.noise, pending: battery.requested, busy: battery.noiseBusy,
                                           error: battery.noiseError,
@@ -862,11 +885,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                                               battery.updateNoise(mode, manual: true)
                                           })
                                 .disabled(learning || !ready)
-                            Divider()
                         }
                         OutputControls(audio: app.audio, checking: app.checkingOutput) { leave(app.openSound) }
                     }
-                    .padding(.vertical, 13).padding(.horizontal, 14).panelGroup()
+                    .padding(.top, 16).padding(.horizontal, 4)
                 } else {
                     pairing
                 }
@@ -882,13 +904,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                 HStack(spacing: 8) {
                     let card = app.cardBattery
                     if card.state == .reading { ProgressView().controlSize(.small) }
-                    Text(card.statusText).font(.callout).foregroundStyle(.secondary)
+                    Text(card.statusText).font(.callout).foregroundStyle(Color.panelSecondary)
                     if card.state == .permission {
                         Button("允许访问…") { leave(app.openPrivacy) }
                     } else if card.state == .finished && canRefresh {
                         Button("重新读取", action: app.refreshPanel).disabled(battery.noiseBusy || learning)
                     }
-                }.frame(height: 52)
+                }.buttonStyle(PanelSecondaryStyle()).frame(height: 52)
             }
         }
 
@@ -921,12 +943,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                 }
             }
             .multilineTextAlignment(.center).buttonStyle(PanelActionStyle())
-            .font(.system(size: 13, weight: .medium)).padding(.vertical, 14)
+            .font(.system(size: 13, weight: .medium)).padding(.horizontal, 4).padding(.vertical, 10)
         }
 
         private var settings: some View {
-            VStack(spacing: 9) {
-                pageHeader("设置")
+            VStack(spacing: 10) {
+                pageHeader("设置").overlay(alignment: .trailing) { ThemeMenu(theme: $theme) }
                 if !app.classic.paired.isEmpty {
                     Picker("耳机", selection: Binding(get: { app.classic.pinned }, set: { app.classic.pin($0) })) {
                         Text("自动选择").tag(Headset?.none)
@@ -969,7 +991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                     if app.radio.hasLearned {
                         action("忘记开盖信号", "trash", app.forget).disabled(learning)
                     }
-                }.padding(.vertical, 6).padding(.horizontal, 13).panelGroup()
+                }.padding(6).panelGroup()
             }
         }
 
@@ -985,8 +1007,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject, NSPo
                     Text(title)
                     Spacer()
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                }.frame(height: 28).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+                }.padding(.horizontal, 7).frame(height: 30).contentShape(Rectangle())
+            }.buttonStyle(ReadingStyle())
         }
 
         private func toggle(_ label: String, _ value: Bool, _ run: @escaping () -> Void) -> some View {
@@ -1063,8 +1085,50 @@ extension AppDelegate {
         } else if name == "unavailable" {
             audio.simulate(OutputState())
         } else {
-            audio.simulate(OutputState(device: device, currentID: device.id, volume: 0.42, muted: name == "off"),
+            let volume: Float = name == "charging" ? 1 : (name == "single" ? 0 : 0.42)
+            audio.simulate(OutputState(device: device, currentID: device.id, volume: volume, muted: name == "off"),
                            favorite: name == "off" ? 1 : (name == "low" ? 0.35 : nil))
+        }
+    }
+
+    private func renderThemes(at folder: URL) throws {
+        let volume = Grid(horizontalSpacing: 14, verticalSpacing: 12) {
+            ForEach(PanelTheme.allCases, id: \.self) { theme in
+                GridRow {
+                    Text(theme.title).font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(theme.palette(.light).accent)
+                    ForEach([ColorScheme.light, .dark], id: \.self) { scheme in
+                        let palette = theme.palette(scheme)
+                        OutputControls(audio: self.audio, checking: false, openSound: {})
+                            .padding(.horizontal, 14).padding(.vertical, 13).frame(width: 324)
+                            .panelGroup().background(palette.base, in: RoundedRectangle(cornerRadius: 16))
+                            .environment(\.panelPalette, palette).environment(\.colorScheme, scheme)
+                    }
+                }
+            }
+        }.padding(20).background(Color(white: 0.94))
+        try withPanelPreview(volume, dark: false) { view in
+            try savePanelFrame(view, to: folder.appendingPathComponent("volume.png"))
+        }
+
+        let themes = PanelTheme.allCases.filter { $0 != .glacier }
+        for scheme in [ColorScheme.light, .dark] {
+            let columns = [GridItem(.fixed(356), spacing: 28), GridItem(.fixed(356))]
+            let sheet = LazyVGrid(columns: columns, spacing: 22) {
+                ForEach(themes, id: \.self) { theme in
+                    VStack(spacing: 10) {
+                        Text(theme.title).font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(theme.palette(scheme).accent)
+                        Controls(app: self, theme: .constant(theme)).previewSurface(scheme)
+                    }
+                }
+            }
+            .frame(width: 740).padding(26)
+            .background(scheme == .dark ? Color(white: 0.06) : Color(white: 0.92))
+            try withPanelPreview(sheet, dark: scheme == .dark) { view in
+                let name = scheme == .dark ? "themes-dark.png" : "themes.png"
+                try savePanelFrame(view, to: folder.appendingPathComponent(name))
+            }
         }
     }
 
@@ -1084,6 +1148,7 @@ extension AppDelegate {
         try withPanelPreview(pair, dark: false) { view in
             try savePanelFrame(view, to: folder.appendingPathComponent("overview.png"))
         }
+        try renderThemes(at: folder)
         for name in ["connected", "history", "history-mixed", "history-focus", "history-dense", "history-recent",
                      "history-gap", "history-one", "history-empty", "history-preview", "snoozed",
                      "transparent", "off", "speaker", "unavailable", "low", "charging",

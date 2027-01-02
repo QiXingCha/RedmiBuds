@@ -9,7 +9,7 @@ trap 'rm -rf "$stage"' EXIT
 root="Redmi-Buds"
 files=(.gitignore .github/workflows/ci.yml .github/ISSUE_TEMPLATE/bug_report.md
        Package.swift README.md CONTRIBUTING.md LICENSE
-       Docs/Usage.md Docs/Preview.webp Resources/Info.plist Resources/Buds.metal Resources/Glacier.png
+       Docs/Usage.md Docs/Preview.webp Docs/Volume.webp Resources/Info.plist Resources/Buds.metal Resources/Glacier.png
        Sources/BudsCore/*.swift Sources/RedmiBuds/*.swift
        Tests/BudsCoreTests/*.swift Tests/DiscoveryTests/*.swift
        Scripts/Icon.swift Scripts/Render.swift Scripts/ScanBenchmark.swift
